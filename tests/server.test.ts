@@ -888,6 +888,18 @@ describe('server.security-boundaries', () => {
     for (const [name] of normal.headers.entries()) {
       expect(name.toLowerCase().startsWith('access-control-')).toBe(false);
     }
+    for (const responseHeaders of [normal.headers, (await rawRequest(server, { path: '/' })).headers]) {
+      const getHeader = (name: string): string | null | undefined =>
+        typeof (responseHeaders as Headers).get === 'function'
+          ? (responseHeaders as Headers).get(name)
+          : (responseHeaders as http.IncomingHttpHeaders)[name]?.toString();
+      expect(getHeader('content-security-policy')).toBe(
+        "default-src 'self'; script-src 'self'; style-src 'self'",
+      );
+      expect(getHeader('x-content-type-options')).toBe('nosniff');
+      expect(getHeader('x-frame-options')).toBe('DENY');
+      expect(getHeader('referrer-policy')).toBe('no-referrer');
+    }
     const optionsResponse = await rawRequest(server, {
       method: 'OPTIONS',
       path: '/api/snippets',

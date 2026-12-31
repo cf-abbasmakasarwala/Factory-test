@@ -281,7 +281,7 @@ export default function App() {
         throw new Error('Import file is not valid JSON.');
       }
       await snippetEditorRef.current?.quiesce();
-      await scratchpadRef.current?.quiesce();
+      await scratchpadRef.current?.flush();
       await importData(parsed);
       const [loadedSnippets, loadedScratchpad] = await Promise.all([listSnippets(), getScratchpad()]);
       setSnippets(sortSnippets(loadedSnippets));
@@ -301,7 +301,6 @@ export default function App() {
       <header className="app-header">
         <div className="app-title">
           <h1>Markdown Snippets &amp; Scratchpad</h1>
-          <p className="app-subtitle">Save reusable Markdown snippets and keep a quick scratchpad on this machine.</p>
         </div>
         <div className="header-actions">
           <button
@@ -327,6 +326,7 @@ export default function App() {
             onChange={(event) => void handleImportFile(event)}
             className="visually-hidden"
             aria-label="Import JSON file"
+            tabIndex={-1}
             disabled={mutationsDisabled || importing || loading}
           />
         </div>

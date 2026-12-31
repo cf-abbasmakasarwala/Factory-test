@@ -7,6 +7,7 @@ export const MAX_TAG_LENGTH = 50;
 export const MAX_REVISION = Number.MAX_SAFE_INTEGER - 1;
 
 const FIXED_EXPORTED_AT = '1970-01-01T00:00:00.000Z';
+const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -285,7 +286,11 @@ export function validateImportDocument(raw: unknown): AppState {
     if (!allowed.has(key)) throw new ValidationError(`Unknown import field: ${key}.`);
   }
   if ('exportedAt' in raw) {
-    if (typeof raw.exportedAt !== 'string' || !Number.isFinite(Date.parse(raw.exportedAt))) {
+    if (
+      typeof raw.exportedAt !== 'string' ||
+      !ISO_DATE_TIME_RE.test(raw.exportedAt) ||
+      !Number.isFinite(Date.parse(raw.exportedAt))
+    ) {
       throw new ValidationError('exportedAt must be a valid ISO date string.', {
         exportedAt: 'Invalid exportedAt.',
       });
@@ -310,6 +315,10 @@ export function createExportDocument(state: AppState, exportedAt: string): Expor
 export function exportDocumentBytes(state: AppState): number {
   const doc = createExportDocument(state, FIXED_EXPORTED_AT);
   return Buffer.byteLength(JSON.stringify(doc), 'utf8');
+}
+
+export function exportEnvelopeOverheadBytes(): number {
+  return Buffer.byteLength(`"exportedAt":"${FIXED_EXPORTED_AT}",`, 'utf8');
 }
 
 export function emptyState(): AppState {

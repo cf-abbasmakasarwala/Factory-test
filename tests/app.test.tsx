@@ -462,7 +462,7 @@ describe('ui.snippet-crud-validation', () => {
     const preview = within(screen.getByRole('region', { name: 'Snippet editor' })).getByLabelText(
       'Markdown preview',
     );
-    expect(preview.querySelector('h1')?.textContent).toBe('Beta');
+    await waitFor(() => expect(preview.querySelector('h1')?.textContent).toBe('Beta'));
     expect(preview.querySelector('em')?.textContent).toBe('emphasised');
   });
 
@@ -477,7 +477,7 @@ describe('ui.snippet-crud-validation', () => {
     const user = userEvent.setup();
     expect(listTitles()).toEqual(['B', 'A']);
 
-    await user.click(within(listRegion()).getByRole('button', { name: /^A\b/ }));
+    await user.click(within(listRegion()).getByRole('button', { name: /^A/ }));
     await user.click(screen.getByRole('button', { name: 'Pin' }));
 
     await waitFor(() => expect(listTitles()).toEqual(['A', 'B']));
@@ -808,6 +808,31 @@ describe('ui.scratchpad', () => {
   });
 });
 
+describe('ui.preview-performance', () => {
+  it('updates editor text immediately and delays both Markdown previews', async () => {
+    createFakeApi({
+      snippets: [makeSnippet({ body: '# Old body' })],
+      scratchpad: '# Old scratchpad',
+    });
+    await renderLoaded();
+    const user = userEvent.setup();
+    await user.click(within(listRegion()).getByRole('button', { name: /Alpha/ }));
+    const editorPreview = within(editorRegion()).getByLabelText('Markdown preview');
+    const scratchPreview = within(scratchpadRegion()).getByRole('region', { name: 'Scratchpad preview' });
+    await waitFor(() => expect(scratchPreview.querySelector('h1')?.textContent).toBe('Old scratchpad'));
+
+    fireEvent.change(screen.getByLabelText('Markdown body'), { target: { value: '# New body' } });
+    expect(screen.getByLabelText('Markdown body')).toHaveValue('# New body');
+    expect(editorPreview.querySelector('h1')?.textContent).toBe('Old body');
+    await waitFor(() => expect(editorPreview.querySelector('h1')?.textContent).toBe('New body'));
+
+    fireEvent.change(scratchpadInput(), { target: { value: '# New scratchpad' } });
+    expect(scratchpadInput()).toHaveValue('# New scratchpad');
+    expect(scratchPreview.querySelector('h1')?.textContent).toBe('Old scratchpad');
+    await waitFor(() => expect(scratchPreview.querySelector('h1')?.textContent).toBe('New scratchpad'));
+  });
+});
+
 describe('ui.preview-xss', () => {
   it('renders previews safely for snippets and the scratchpad', async () => {
     const payload =
@@ -817,6 +842,13 @@ describe('ui.preview-xss', () => {
     const user = userEvent.setup();
     await user.click(within(listRegion()).getByRole('button', { name: /Alpha/ }));
 
+    await waitFor(() => {
+      const previews = document.querySelectorAll('.markdown-preview');
+      expect(previews).toHaveLength(2);
+      for (const preview of previews) {
+        expect(preview.querySelector('h1')?.textContent).toBe('Safe heading');
+      }
+    });
     for (const preview of document.querySelectorAll('.markdown-preview')) {
       expect(preview.querySelector('h1')?.textContent).toBe('Safe heading');
       expect(preview.querySelector('script')).toBeNull();

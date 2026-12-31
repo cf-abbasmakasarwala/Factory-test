@@ -3,10 +3,11 @@ import * as path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import {
   AppError,
+  MAX_REVISION,
   MAX_STATE_BYTES,
   createExportDocument,
   emptyState,
-  exportDocumentBytes,
+  exportEnvelopeOverheadBytes,
   validateCreateInput,
   validateImportDocument,
   validatePatchInput,
@@ -84,6 +85,12 @@ export class Store {
     }
   }
 
+  private assertCanIncrementRevision(): void {
+    if (this.state.nextRevision >= MAX_REVISION) {
+      throw new AppError(400, 'Revision limit reached. Export your data and start a new data file.');
+    }
+  }
+
   private enqueue<T>(task: () => Promise<T>): Promise<T> {
     const result = this.queue.then(task, task);
     this.queue = result.then(
@@ -94,7 +101,8 @@ export class Store {
   }
 
   private async writeState(candidate: AppState): Promise<void> {
-    if (exportDocumentBytes(candidate) > MAX_STATE_BYTES) {
+    const serialized = JSON.stringify(candidate);
+    if (Buffer.byteLength(serialized, 'utf8') + exportEnvelopeOverheadBytes() > MAX_STATE_BYTES) {
       throw new AppError(413, 'Data exceeds the 5 MiB limit. Remove some content and try again.');
     }
 
@@ -102,7 +110,7 @@ export class Store {
     const tempFile = `${this.dataFile}.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}.tmp`;
     try {
       await fs.mkdir(directory, { recursive: true });
-      await fs.writeFile(tempFile, JSON.stringify(candidate), 'utf8');
+      await fs.writeFile(tempFile, serialized, 'utf8');
       await fs.rename(tempFile, this.dataFile);
     } catch {
       try {
@@ -137,6 +145,7 @@ export class Store {
         throw new AppError(409, 'A snippet with this ID already exists with different content.');
       }
 
+      this.assertCanIncrementRevision();
       const now = new Date().toISOString();
       const snippet: Snippet = {
         id: input.id,
@@ -174,6 +183,7 @@ export class Store {
       const pinnedChanged = pinned !== current.pinned;
 
       if (!contentChanged && !pinnedChanged) return copySnippet(current);
+      if (contentChanged) this.assertCanIncrementRevision();
 
       const now = new Date().toISOString();
       const revision = contentChanged ? this.state.nextRevision : current.revision;

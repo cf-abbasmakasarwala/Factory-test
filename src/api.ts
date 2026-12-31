@@ -119,10 +119,11 @@ export async function getScratchpad(): Promise<string> {
   return data.content;
 }
 
-export async function updateScratchpad(content: string): Promise<void> {
+export async function updateScratchpad(content: string, options: { keepalive?: boolean } = {}): Promise<void> {
   await request<{ ok: true; content: string }>('/api/scratchpad', {
     method: 'PUT',
     body: JSON.stringify({ content }),
+    ...(options.keepalive ? { keepalive: true } : {}),
   });
 }
 

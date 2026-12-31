@@ -31,9 +31,23 @@ export interface AppOptions {
   distDir: string;
 }
 
+const SECURITY_HEADERS: Record<string, string> = {
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+};
+
+function setSecurityHeaders(res: ServerResponse): void {
+  for (const [name, value] of Object.entries(SECURITY_HEADERS)) {
+    res.setHeader(name, value);
+  }
+}
+
 function sendJson(res: ServerResponse, status: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.statusCode = status;
+  setSecurityHeaders(res);
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
   res.setHeader('Content-Length', Buffer.byteLength(payload));
   res.setHeader('Cache-Control', 'no-store');
@@ -171,6 +185,7 @@ async function handleStatic(req: IncomingMessage, res: ServerResponse, rawPath: 
   }
   const contentType = MIME_TYPES[path.extname(filePath).toLowerCase()] ?? 'application/octet-stream';
   res.statusCode = 200;
+  setSecurityHeaders(res);
   res.setHeader('Content-Type', contentType);
   res.setHeader('Content-Length', data.length);
   if (method === 'HEAD') {

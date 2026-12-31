@@ -58,7 +58,7 @@ export function SnippetList({ snippets, selectedId, onSelect, onNew, newDisabled
         <div className="empty-state">
           <p className="empty-title">No snippets yet</p>
           <p className="empty-copy">Create your first Markdown snippet to get started.</p>
-          <button type="button" className="btn btn-primary" onClick={onNew} disabled={newDisabled}>
+          <button type="button" className="btn btn-secondary" onClick={onNew} disabled={newDisabled}>
             New snippet
           </button>
         </div>

@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useId, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiError, createSnippet, deleteSnippet, updateSnippet, type Snippet } from '../api';
 import { renderMarkdown } from '../markdown';
@@ -19,6 +19,18 @@ interface SnippetEditorProps {
 }
 
 type BusyState = 'saving' | 'deleting' | 'pinning' | 'copying' | null;
+
+const PREVIEW_DEBOUNCE_MS = 150;
+
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    if (value === debounced) return;
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, debounced, delayMs]);
+  return debounced;
+}
 
 interface FieldErrors {
   title?: string;
@@ -229,6 +241,9 @@ export const SnippetEditor = forwardRef<SnippetEditorHandle, SnippetEditorProps>
     });
   };
 
+  const previewBody = useDebouncedValue(body, PREVIEW_DEBOUNCE_MS);
+  const previewHtml = useMemo(() => renderMarkdown(previewBody), [previewBody]);
+
   return (
     <form className="snippet-editor" onSubmit={(event) => void handleSave(event)} noValidate>
       <div className="section-header">
@@ -332,7 +347,7 @@ export const SnippetEditor = forwardRef<SnippetEditorHandle, SnippetEditorProps>
 
       <section className="preview-section" aria-label="Markdown preview">
         <h3>Preview</h3>
-        <div className="markdown-preview" dangerouslySetInnerHTML={{ __html: renderMarkdown(body) }} />
+        <div className="markdown-preview" dangerouslySetInnerHTML={{ __html: previewHtml }} />
       </section>
     </form>
   );

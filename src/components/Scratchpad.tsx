@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getScratchpad, updateScratchpad } from '../api';
 import { renderMarkdown } from '../markdown';
 import type { ConfirmOptions } from '../App';
@@ -17,6 +17,23 @@ interface ScratchpadProps {
 type SaveStatus = 'saved' | 'saving' | 'error';
 
 const DEBOUNCE_MS = 400;
+const PREVIEW_DEBOUNCE_MS = 150;
+const KEEPALIVE_MAX_BYTES = 64 * 1024;
+
+function fitsKeepalive(value: string): boolean {
+  const body = JSON.stringify({ content: value });
+  return new TextEncoder().encode(body).length <= KEEPALIVE_MAX_BYTES;
+}
+
+function useDebouncedValue<T>(value: T, delayMs: number): T {
+  const [debounced, setDebounced] = useState(value);
+  useEffect(() => {
+    if (value === debounced) return;
+    const timer = setTimeout(() => setDebounced(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, debounced, delayMs]);
+  return debounced;
+}
 
 export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function Scratchpad(
   { disabled = false, onRequestConfirm },
@@ -34,6 +51,8 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
   const inputSeqRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<string | null>(null);
+  const inFlightValueRef = useRef<string | null>(null);
+  const keepaliveNextRef = useRef(false);
   const drainPromiseRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
 
@@ -61,23 +80,32 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
       while (pendingRef.current !== null) {
         const value = pendingRef.current;
         pendingRef.current = null;
+        const keepalive = keepaliveNextRef.current && fitsKeepalive(value);
+        keepaliveNextRef.current = false;
+        inFlightValueRef.current = value;
         setStatusBoth('saving');
         try {
-          await updateScratchpad(value);
+          await updateScratchpad(value, keepalive ? { keepalive: true } : undefined);
           savedRef.current = value;
           if (pendingRef.current === null && contentRef.current === value) {
             setStatusBoth('saved');
           }
         } catch {
           pendingRef.current = null;
+          keepaliveNextRef.current = false;
           setStatusBoth('error');
           return;
+        } finally {
+          inFlightValueRef.current = null;
         }
       }
     })();
     drainPromiseRef.current = run;
-    void run.finally(() => {
-      if (drainPromiseRef.current === run) drainPromiseRef.current = null;
+    void run.then(() => {
+      if (drainPromiseRef.current === run) {
+        drainPromiseRef.current = null;
+        if (pendingRef.current !== null) void startDrain();
+      }
     });
     return run;
   };
@@ -150,6 +178,7 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
       timerRef.current = null;
     }
     pendingRef.current = null;
+    keepaliveNextRef.current = false;
     inputSeqRef.current += 1;
     contentRef.current = nextContent;
     savedRef.current = nextContent;
@@ -192,18 +221,24 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
         clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      if (contentRef.current === savedRef.current) return;
-      const body = JSON.stringify({ content: contentRef.current });
-      try {
-        void fetch('/api/scratchpad', {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body,
-          keepalive: true,
-        }).catch(() => undefined);
-      } catch {
-        // Keep the editor usable if keepalive fetch is unavailable.
+      const current = contentRef.current;
+      const hasInFlight = drainPromiseRef.current !== null || inFlightValueRef.current !== null;
+      if (
+        current === savedRef.current &&
+        pendingRef.current === null &&
+        !hasInFlight
+      ) {
+        setStatusBoth('saved');
+        return;
       }
+      if (inFlightValueRef.current === current) return;
+      if (pendingRef.current === current && drainPromiseRef.current) {
+        keepaliveNextRef.current = fitsKeepalive(current);
+        return;
+      }
+      pendingRef.current = current;
+      keepaliveNextRef.current = fitsKeepalive(current);
+      void startDrain();
     };
     const handleVisibility = (): void => {
       if (document.visibilityState === 'hidden') flushOnHide();
@@ -266,6 +301,9 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
     setTimeout(() => URL.revokeObjectURL(url), 0);
   };
 
+  const previewContent = useDebouncedValue(content, PREVIEW_DEBOUNCE_MS);
+  const previewHtml = useMemo(() => renderMarkdown(previewContent), [previewContent]);
+
   return (
     <section className="scratchpad" aria-label="Scratchpad">
       <div className="section-header">
@@ -308,7 +346,7 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
         </label>
         <section className="preview-section" aria-label="Scratchpad preview">
           <h3>Preview</h3>
-          <div className="markdown-preview" dangerouslySetInnerHTML={{ __html: renderMarkdown(content) }} />
+          <div className="markdown-preview" dangerouslySetInnerHTML={{ __html: previewHtml }} />
         </section>
       </div>
 
