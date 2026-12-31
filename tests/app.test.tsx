@@ -686,6 +686,52 @@ describe('ui.scratchpad', () => {
     expect(scratchpadInput()).toHaveValue('draft text');
   });
 
+  it('sends a pagehide flush through the ordered queue so the newest content wins', async () => {
+    const api = createFakeApi({ scratchpad: 'old' });
+    await renderLoaded();
+    const hold = api.holdNext('PUT', '/api/scratchpad');
+
+    fireEvent.change(scratchpadInput(), { target: { value: 'first' } });
+    await waitFor(
+      () =>
+        expect(
+          api.calls.filter((call) => call.method === 'PUT' && call.url === '/api/scratchpad'),
+        ).toHaveLength(1),
+      { timeout: 1500 },
+    );
+
+    fireEvent.change(scratchpadInput(), { target: { value: 'second' } });
+    window.dispatchEvent(new Event('pagehide'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const putsBeforeRelease = api.calls.filter(
+      (call) => call.method === 'PUT' && call.url === '/api/scratchpad',
+    ).length;
+    hold.release();
+
+    await waitFor(() => expect(api.getScratchpad()).toBe('second'), { timeout: 1500 });
+    expect(putsBeforeRelease).toBe(1);
+    const puts = api.calls.filter((call) => call.method === 'PUT' && call.url === '/api/scratchpad');
+    expect(puts.map((call) => call.body.content)).toEqual(['first', 'second']);
+  });
+
+  it('keeps keepalive pagehide flushes within the 64 KiB browser limit and still saves larger text', async () => {
+    const api = createFakeApi({ scratchpad: 'old' });
+    await renderLoaded();
+    const large = 'x'.repeat(70 * 1024);
+
+    fireEvent.change(scratchpadInput(), { target: { value: large } });
+    window.dispatchEvent(new Event('pagehide'));
+
+    await waitFor(() => expect(api.getScratchpad()).toBe(large), { timeout: 1500 });
+    const puts = api.calls.filter((call) => call.method === 'PUT' && call.url === '/api/scratchpad');
+    expect(puts.some((call) => call.body.content === large)).toBe(true);
+    for (const call of puts) {
+      if (call.keepalive) {
+        expect(new TextEncoder().encode(JSON.stringify(call.body)).length).toBeLessThanOrEqual(64 * 1024);
+      }
+    }
+  });
+
   it('orders clear after an in-flight save and persists the empty scratchpad', async () => {
     const api = createFakeApi({ scratchpad: 'old' });
     await renderLoaded();
@@ -861,6 +907,29 @@ describe('ui.import-export', () => {
     fireEvent.change(fileInput, { target: { files: [tooLarge] } });
     await waitFor(() => expect(screen.getByText('Import file must be 5 MB or smaller.')).toBeInTheDocument());
     expect(api.calls.filter((call) => call.url === '/api/import')).toHaveLength(1);
+  });
+
+  it('keeps pending scratchpad edits and leaves the Saving status when an import is rejected', async () => {
+    const api = createFakeApi({ snippets: [makeSnippet({ title: 'Keep' })], scratchpad: 'old' });
+    await renderLoaded();
+    const fileInput = screen.getByLabelText('Import JSON file');
+    fireEvent.change(scratchpadInput(), { target: { value: 'pending edit' } });
+
+    const invalid = new File(
+      [JSON.stringify({ version: 1, nextRevision: 2, snippets: [], scratchpad: '', extra: true })],
+      'invalid.json',
+      { type: 'application/json' },
+    );
+    fireEvent.change(fileInput, { target: { files: [invalid] } });
+
+    await waitFor(() => expect(screen.getByText('Unknown import field: extra.')).toBeInTheDocument(), {
+      timeout: 1500,
+    });
+    expect(scratchpadInput()).toHaveValue('pending edit');
+    await waitFor(() => expect(api.getScratchpad()).toBe('pending edit'), { timeout: 1500 });
+    expect(within(scratchpadRegion()).getByText('Saved')).toBeInTheDocument();
+    expect(within(scratchpadRegion()).queryByText('Saving…')).not.toBeInTheDocument();
+    expect(listTitles()).toEqual(['Keep']);
   });
 });
 

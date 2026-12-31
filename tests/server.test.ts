@@ -313,6 +313,39 @@ describe('server.validation-limits', () => {
     expect((await api(server, 'PUT', '/api/scratchpad', { content: 123 })).status).toBe(400);
     expect(await fs.readFile(server.dataFile, 'utf8')).toBe(before);
   });
+
+  it('counts title, body and tag limits in Unicode code points', async () => {
+    const server = await startServer();
+    const emoji = '😀';
+
+    const atLimit = await api(
+      server,
+      'POST',
+      '/api/snippets',
+      snippetInput({
+        title: emoji.repeat(200),
+        body: 'b'.repeat(100000),
+        tags: [emoji.repeat(50)],
+      }),
+    );
+    expect(atLimit.status).toBe(201);
+
+    const overTitle = await api(
+      server,
+      'POST',
+      '/api/snippets',
+      snippetInput({ id: ID2, title: emoji.repeat(201) }),
+    );
+    expect(overTitle.status).toBe(400);
+
+    const overTag = await api(
+      server,
+      'POST',
+      '/api/snippets',
+      snippetInput({ id: ID3, tags: [emoji.repeat(51)] }),
+    );
+    expect(overTag.status).toBe(400);
+  });
 });
 
 describe('server.not-found-404', () => {
@@ -403,6 +436,9 @@ describe('server.scratchpad', () => {
     const rejected = await api(server, 'PUT', '/api/scratchpad', { content: over });
     expect(rejected.status).toBe(413);
     expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe(large);
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/scratchpad')).json.content).toBe(large);
   });
 });
 
@@ -494,6 +530,82 @@ describe('server.export-import-validation', () => {
     const huge = await api(server, 'POST', '/api/import', hugePayload);
     expect(huge.status).toBe(413);
     expect(await fs.readFile(server.dataFile, 'utf8')).toBe(before);
+  });
+
+  it('normalises offset import timestamps to UTC and rejects non-ISO exportedAt', async () => {
+    const server = await startServer();
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({
+        exportedAt: '2026-02-01T10:00:00.000Z',
+        snippets: [
+          exportSnippet({
+            createdAt: '2026-01-01T05:30:00+05:30',
+            updatedAt: '2026-01-02T00:00:00.000Z',
+          }),
+        ],
+      }),
+    );
+    expect(imported.status).toBe(200);
+    const detail = await api(server, 'GET', `/api/snippets/${ID1}`);
+    expect(detail.json.snippet.createdAt).toBe('2026-01-01T00:00:00.000Z');
+
+    const before = await fs.readFile(server.dataFile, 'utf8');
+    for (const exportedAt of ['January 1, 2026', '2026/01/01 10:00:00']) {
+      const rejected = await api(server, 'POST', '/api/import', importDoc({ exportedAt }));
+      expect(rejected.status).toBe(400);
+    }
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(before);
+  });
+});
+
+describe('server.revision-bounds', () => {
+  it('keeps the stored data readable after a create near the safe-integer revision limit', async () => {
+    const server = await startServer();
+    const nearMax = Number.MAX_SAFE_INTEGER - 1;
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({ nextRevision: nearMax, snippets: [] }),
+    );
+    expect([200, 400]).toContain(imported.status);
+    if (imported.status === 200) {
+      const created = await api(server, 'POST', '/api/snippets', snippetInput());
+      expect([201, 400, 413]).toContain(created.status);
+      if (created.status === 201) {
+        expect((await api(server, 'GET', '/api/snippets')).json.snippets).toHaveLength(1);
+      }
+    }
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
+  });
+
+  it('keeps the stored data readable after an edit near the safe-integer revision limit', async () => {
+    const server = await startServer();
+    const nearMax = Number.MAX_SAFE_INTEGER - 1;
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({
+        nextRevision: nearMax,
+        snippets: [exportSnippet({ revision: nearMax - 1 })],
+      }),
+    );
+    expect([200, 400]).toContain(imported.status);
+    if (imported.status === 200) {
+      const edited = await api(server, 'PATCH', `/api/snippets/${ID1}`, {
+        title: 'Edited at boundary',
+      });
+      expect([200, 400, 413]).toContain(edited.status);
+    }
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
   });
 });
 
