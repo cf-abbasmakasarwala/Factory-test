@@ -7,7 +7,29 @@ export const MAX_TAG_LENGTH = 50;
 export const MAX_REVISION = Number.MAX_SAFE_INTEGER - 1;
 
 const FIXED_EXPORTED_AT = '1970-01-01T00:00:00.000Z';
-const ISO_DATE_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_DATE_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
+
+function isValidIsoDateTime(value: string): boolean {
+  const match = ISO_DATE_TIME_RE.exec(value);
+  if (!match || !Number.isFinite(Date.parse(value))) return false;
+  const [, year, month, day, hour, minute, second, zone] = match;
+  if (zone !== 'Z') {
+    const offsetHour = Number(zone.slice(1, 3));
+    const offsetMinute = Number(zone.slice(4, 6));
+    if (offsetHour > 23 || offsetMinute > 59) return false;
+  }
+  const date = new Date(0);
+  date.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+  date.setUTCHours(Number(hour), Number(minute), Number(second), 0);
+  return (
+    date.getUTCFullYear() === Number(year) &&
+    date.getUTCMonth() === Number(month) - 1 &&
+    date.getUTCDate() === Number(day) &&
+    date.getUTCHours() === Number(hour) &&
+    date.getUTCMinutes() === Number(minute) &&
+    date.getUTCSeconds() === Number(second)
+  );
+}
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
@@ -286,11 +308,7 @@ export function validateImportDocument(raw: unknown): AppState {
     if (!allowed.has(key)) throw new ValidationError(`Unknown import field: ${key}.`);
   }
   if ('exportedAt' in raw) {
-    if (
-      typeof raw.exportedAt !== 'string' ||
-      !ISO_DATE_TIME_RE.test(raw.exportedAt) ||
-      !Number.isFinite(Date.parse(raw.exportedAt))
-    ) {
+    if (typeof raw.exportedAt !== 'string' || !isValidIsoDateTime(raw.exportedAt)) {
       throw new ValidationError('exportedAt must be a valid ISO date string.', {
         exportedAt: 'Invalid exportedAt.',
       });
@@ -310,11 +328,6 @@ export function createExportDocument(state: AppState, exportedAt: string): Expor
     snippets: state.snippets.map((snippet) => ({ ...snippet, tags: [...snippet.tags] })),
     scratchpad: state.scratchpad,
   };
-}
-
-export function exportDocumentBytes(state: AppState): number {
-  const doc = createExportDocument(state, FIXED_EXPORTED_AT);
-  return Buffer.byteLength(JSON.stringify(doc), 'utf8');
 }
 
 export function exportEnvelopeOverheadBytes(): number {

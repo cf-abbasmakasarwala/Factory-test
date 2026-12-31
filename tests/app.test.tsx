@@ -686,6 +686,39 @@ describe('ui.scratchpad', () => {
     expect(scratchpadInput()).toHaveValue('draft text');
   });
 
+  it('keeps an in-flight autosave for the current text alive across pagehide', async () => {
+    const api = createFakeApi({ scratchpad: 'old' });
+    await renderLoaded();
+    const hold = api.holdNext('PUT', '/api/scratchpad');
+
+    fireEvent.change(scratchpadInput(), { target: { value: 'current text' } });
+    await waitFor(
+      () =>
+        expect(
+          api.calls.filter((call) => call.method === 'PUT' && call.url === '/api/scratchpad'),
+        ).toHaveLength(1),
+      { timeout: 1500 },
+    );
+    const inFlight = api.calls.find((call) => call.method === 'PUT' && call.url === '/api/scratchpad');
+    expect(inFlight?.body).toEqual({ content: 'current text' });
+    expect(inFlight?.keepalive).toBe(true);
+
+    window.dispatchEvent(new Event('pagehide'));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const putsWhileHidden = api.calls.filter(
+      (call) => call.method === 'PUT' && call.url === '/api/scratchpad',
+    );
+    expect(putsWhileHidden).toHaveLength(1);
+    expect(putsWhileHidden[0].keepalive).toBe(true);
+    hold.release();
+
+    await waitFor(() => expect(api.getScratchpad()).toBe('current text'), { timeout: 1500 });
+    expect(within(scratchpadRegion()).getByText('Saved')).toBeInTheDocument();
+    cleanup();
+    await renderLoaded();
+    expect(scratchpadInput()).toHaveValue('current text');
+  });
+
   it('sends a pagehide flush through the ordered queue so the newest content wins', async () => {
     const api = createFakeApi({ scratchpad: 'old' });
     await renderLoaded();

@@ -553,7 +553,13 @@ describe('server.export-import-validation', () => {
     expect(detail.json.snippet.createdAt).toBe('2026-01-01T00:00:00.000Z');
 
     const before = await fs.readFile(server.dataFile, 'utf8');
-    for (const exportedAt of ['January 1, 2026', '2026/01/01 10:00:00']) {
+    for (const exportedAt of [
+      'January 1, 2026',
+      '2026/01/01 10:00:00',
+      '2026-02-30T10:00:00Z',
+      '2026-01-01T24:00:00Z',
+      '2026-01-01T10:00:00+24:00',
+    ]) {
       const rejected = await api(server, 'POST', '/api/import', importDoc({ exportedAt }));
       expect(rejected.status).toBe(400);
     }
@@ -571,14 +577,10 @@ describe('server.revision-bounds', () => {
       '/api/import',
       importDoc({ nextRevision: nearMax, snippets: [] }),
     );
-    expect([200, 400]).toContain(imported.status);
-    if (imported.status === 200) {
-      const created = await api(server, 'POST', '/api/snippets', snippetInput());
-      expect([201, 400, 413]).toContain(created.status);
-      if (created.status === 201) {
-        expect((await api(server, 'GET', '/api/snippets')).json.snippets).toHaveLength(1);
-      }
-    }
+    expect(imported.status).toBe(200);
+    const created = await api(server, 'POST', '/api/snippets', snippetInput());
+    expect(created.status).toBe(400);
+    expect((await api(server, 'GET', '/api/snippets')).json.snippets).toEqual([]);
 
     const reloaded = await startServer({ dataFile: server.dataFile });
     expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
@@ -596,13 +598,13 @@ describe('server.revision-bounds', () => {
         snippets: [exportSnippet({ revision: nearMax - 1 })],
       }),
     );
-    expect([200, 400]).toContain(imported.status);
-    if (imported.status === 200) {
-      const edited = await api(server, 'PATCH', `/api/snippets/${ID1}`, {
-        title: 'Edited at boundary',
-      });
-      expect([200, 400, 413]).toContain(edited.status);
-    }
+    expect(imported.status).toBe(200);
+    const before = await api(server, 'GET', `/api/snippets/${ID1}`);
+    const edited = await api(server, 'PATCH', `/api/snippets/${ID1}`, {
+      title: 'Edited at boundary',
+    });
+    expect(edited.status).toBe(400);
+    expect((await api(server, 'GET', `/api/snippets/${ID1}`)).json).toEqual(before.json);
 
     const reloaded = await startServer({ dataFile: server.dataFile });
     expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });

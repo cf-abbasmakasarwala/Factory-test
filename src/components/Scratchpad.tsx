@@ -5,7 +5,6 @@ import type { ConfirmOptions } from '../App';
 
 export interface ScratchpadHandle {
   flush: () => Promise<void>;
-  quiesce: () => Promise<void>;
   reset: (content: string) => void;
 }
 
@@ -52,7 +51,6 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingRef = useRef<string | null>(null);
   const inFlightValueRef = useRef<string | null>(null);
-  const keepaliveNextRef = useRef(false);
   const drainPromiseRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
 
@@ -80,8 +78,7 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
       while (pendingRef.current !== null) {
         const value = pendingRef.current;
         pendingRef.current = null;
-        const keepalive = keepaliveNextRef.current && fitsKeepalive(value);
-        keepaliveNextRef.current = false;
+        const keepalive = fitsKeepalive(value);
         inFlightValueRef.current = value;
         setStatusBoth('saving');
         try {
@@ -92,7 +89,6 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
           }
         } catch {
           pendingRef.current = null;
-          keepaliveNextRef.current = false;
           setStatusBoth('error');
           return;
         } finally {
@@ -156,29 +152,12 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
     }
   };
 
-  const quiesce = async (): Promise<void> => {
-    if (timerRef.current) {
-      clearTimeout(timerRef.current);
-      timerRef.current = null;
-    }
-    pendingRef.current = null;
-    if (drainPromiseRef.current) {
-      try {
-        await drainPromiseRef.current;
-      } catch {
-        // The caller discards pending work before importing new data.
-      }
-    }
-    pendingRef.current = null;
-  };
-
   const reset = (nextContent: string): void => {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
       timerRef.current = null;
     }
     pendingRef.current = null;
-    keepaliveNextRef.current = false;
     inputSeqRef.current += 1;
     contentRef.current = nextContent;
     savedRef.current = nextContent;
@@ -188,7 +167,7 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
     setStatusBoth('saved');
   };
 
-  useImperativeHandle(ref, () => ({ flush, quiesce, reset }));
+  useImperativeHandle(ref, () => ({ flush, reset }));
 
   useEffect(() => {
     let cancelled = false;
@@ -232,12 +211,8 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
         return;
       }
       if (inFlightValueRef.current === current) return;
-      if (pendingRef.current === current && drainPromiseRef.current) {
-        keepaliveNextRef.current = fitsKeepalive(current);
-        return;
-      }
+      if (pendingRef.current === current && drainPromiseRef.current) return;
       pendingRef.current = current;
-      keepaliveNextRef.current = fitsKeepalive(current);
       void startDrain();
     };
     const handleVisibility = (): void => {
