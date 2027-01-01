@@ -74,4 +74,23 @@ describe('template placeholder parsing and substitution', () => {
     expect(substitutePlaceholders(template, new Map())).toBe(' |  | ');
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
   });
+
+  it('handles empty template, empty-name colons, and whitespace in names', () => {
+    expect(extractPlaceholders('')).toEqual([]);
+    expect(substitutePlaceholders('', new Map())).toBe('');
+
+    const malformed = '{{:default}} {{a\nb}} {{a\tb}}';
+    expect(extractPlaceholders(malformed)).toEqual([]);
+    expect(substitutePlaceholders(malformed, new Map([['ignored', 'x']]))).toBe(malformed);
+  });
+
+  it('keeps first defined default across duplicate placeholders and handles Object.prototype method names', () => {
+    const template = '{{env:staging}} / {{env:prod}} / {{toString}} / {{hasOwnProperty}}';
+    expect(extractPlaceholders(template)).toEqual([
+      { name: 'env', defaultValue: 'staging' },
+      { name: 'toString', defaultValue: undefined },
+      { name: 'hasOwnProperty', defaultValue: undefined },
+    ]);
+    expect(substitutePlaceholders(template, new Map())).toBe('staging / staging /  / ');
+  });
 });

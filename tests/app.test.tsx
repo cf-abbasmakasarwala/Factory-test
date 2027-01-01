@@ -1333,4 +1333,56 @@ describe('ui.template-insertion', () => {
     await user.click(within(listRegion()).getByRole('button', { name: /Degraded/ }));
     expect(within(editorRegion()).getByRole('button', { name: 'Insert into Scratchpad' })).toBeDisabled();
   });
+
+  it('avoids extra newline when scratchpad already ends with newline and splices at index 0', async () => {
+    createFakeApi({
+      snippets: [makeSnippet({ title: 'Line', body: 'NEXT' })],
+      scratchpad: 'Line 1\n',
+    });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    await user.click(within(listRegion()).getByRole('button', { name: /Line/ }));
+    await user.click(within(editorRegion()).getByRole('button', { name: 'Insert into Scratchpad' }));
+    expect(scratchpadInput().value).toBe('Line 1\nNEXT');
+
+    const textarea = scratchpadInput();
+    fireEvent.focus(textarea);
+    textarea.setSelectionRange(0, 0);
+    fireEvent.select(textarea);
+
+    await user.click(within(editorRegion()).getByRole('button', { name: 'Insert into Scratchpad' }));
+    expect(scratchpadInput().value).toBe('NEXTLine 1\nNEXT');
+  });
+
+  it('ignores Ctrl+Enter in search input, focuses first modal input, restores trigger focus on close, and updates save status', async () => {
+    createFakeApi({
+      snippets: [makeSnippet({ title: 'StatusTest', body: 'Hello {{who}}' })],
+    });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    await user.click(within(listRegion()).getByRole('button', { name: /StatusTest/ }));
+    fireEvent.keyDown(screen.getByLabelText('Search snippets'), { key: 'Enter', ctrlKey: true });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    const insertBtn = within(editorRegion()).getByRole('button', { name: 'Insert into Scratchpad' });
+    insertBtn.focus();
+    await user.click(insertBtn);
+
+    const dialog = screen.getByRole('dialog', { name: 'Fill template placeholders' });
+    const whoInput = within(dialog).getByLabelText('who');
+    expect(whoInput).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(insertBtn).toHaveFocus();
+
+    await user.click(insertBtn);
+    const reopened = screen.getByRole('dialog', { name: 'Fill template placeholders' });
+    await user.type(within(reopened).getByLabelText('who'), 'world');
+    await user.click(within(reopened).getByRole('button', { name: 'Insert' }));
+
+    await waitFor(() => expect(within(scratchpadRegion()).getByRole('status')).toHaveTextContent('Saved'));
+  });
 });
