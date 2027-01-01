@@ -1385,4 +1385,64 @@ describe('ui.template-insertion', () => {
 
     await waitFor(() => expect(within(scratchpadRegion()).getByRole('status')).toHaveTextContent('Saved'));
   });
+
+  it('shows Not saved and retries after an autosave failure following template insertion', async () => {
+    const api = createFakeApi({
+      snippets: [makeSnippet({ title: 'RetrySnippet', body: 'Hello {{name}}' })],
+    });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    api.setFailure((method, url) =>
+      method === 'PUT' && url === '/api/scratchpad' ? { status: 500, body: { error: 'Save failed.' } } : null,
+    );
+
+    await user.click(within(listRegion()).getByRole('button', { name: /RetrySnippet/ }));
+    await user.click(within(editorRegion()).getByRole('button', { name: 'Insert into Scratchpad' }));
+
+    const dialog = screen.getByRole('dialog', { name: 'Fill template placeholders' });
+    await user.type(within(dialog).getByLabelText('name'), 'world');
+    await user.click(within(dialog).getByRole('button', { name: 'Insert' }));
+
+    expect(scratchpadInput().value).toBe('Hello world');
+    await waitFor(() => expect(within(scratchpadRegion()).getByText('Not saved')).toBeInTheDocument(), {
+      timeout: 1500,
+    });
+
+    api.setFailure(null);
+    await user.click(within(scratchpadRegion()).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(api.getScratchpad()).toBe('Hello world'));
+    expect(within(scratchpadRegion()).getByText('Saved')).toBeInTheDocument();
+  });
+
+  it('preserves Ctrl+Enter cursor splicing across modal focus steal and restores textarea focus on Escape', async () => {
+    createFakeApi({
+      snippets: [makeSnippet({ title: 'Splice', body: '{{token}}' })],
+      scratchpad: 'alpha omega',
+    });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    await user.click(within(listRegion()).getByRole('button', { name: /Splice/ }));
+
+    const textarea = scratchpadInput();
+    textarea.focus();
+    textarea.setSelectionRange(6, 11);
+    fireEvent.select(textarea);
+
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    const dialog = screen.getByRole('dialog', { name: 'Fill template placeholders' });
+    expect(within(dialog).getByLabelText('token')).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(textarea).toHaveFocus();
+
+    fireEvent.keyDown(textarea, { key: 'Enter', ctrlKey: true });
+    const reopened = screen.getByRole('dialog', { name: 'Fill template placeholders' });
+    await user.type(within(reopened).getByLabelText('token'), 'beta');
+    await user.click(within(reopened).getByRole('button', { name: 'Insert' }));
+
+    expect(scratchpadInput().value).toBe('alpha beta');
+  });
 });
