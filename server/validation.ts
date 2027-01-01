@@ -459,7 +459,7 @@ export function computeMergePlan(
 
     const existingIndex = indexById.get(incoming.id);
     if (existingIndex === undefined) {
-      if (nextRevision > MAX_REVISION) {
+      if (nextRevision >= MAX_REVISION) {
         throw new AppError(400, 'Revision limit reached. Export your data and start a new data file.');
       }
       mergedSnippets.push({
@@ -480,7 +480,7 @@ export function computeMergePlan(
     }
 
     if (Date.parse(incoming.updatedAt) > Date.parse(local.updatedAt)) {
-      if (nextRevision > MAX_REVISION) {
+      if (nextRevision >= MAX_REVISION) {
         throw new AppError(400, 'Revision limit reached. Export your data and start a new data file.');
       }
       mergedSnippets[existingIndex] = {

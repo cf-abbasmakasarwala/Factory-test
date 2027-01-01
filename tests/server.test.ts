@@ -609,6 +609,73 @@ describe('server.revision-bounds', () => {
     const reloaded = await startServer({ dataFile: server.dataFile });
     expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
   });
+
+  it('keeps the stored data readable after a merge create near the safe-integer revision limit', async () => {
+    const server = await startServer();
+    const nearMax = Number.MAX_SAFE_INTEGER - 1;
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({ nextRevision: nearMax, snippets: [] }),
+    );
+    expect(imported.status).toBe(200);
+
+    const merged = await api(
+      server,
+      'POST',
+      '/api/import?mode=merge',
+      importDoc({ snippets: [exportSnippet({ id: ID1, revision: 1 })] }),
+    );
+    expect(merged.status).toBe(400);
+    expect((await api(server, 'GET', '/api/snippets')).json.snippets).toEqual([]);
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
+  });
+
+  it('keeps the stored data readable after a merge update near the safe-integer revision limit', async () => {
+    const server = await startServer();
+    const nearMax = Number.MAX_SAFE_INTEGER - 1;
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({
+        nextRevision: nearMax,
+        snippets: [
+          exportSnippet({
+            id: ID1,
+            revision: nearMax - 1,
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          }),
+        ],
+      }),
+    );
+    expect(imported.status).toBe(200);
+
+    const before = await api(server, 'GET', `/api/snippets/${ID1}`);
+    const merged = await api(
+      server,
+      'POST',
+      '/api/import?mode=merge',
+      importDoc({
+        snippets: [
+          exportSnippet({
+            id: ID1,
+            title: 'Updated via merge at boundary',
+            revision: 1,
+            updatedAt: '2026-01-02T00:00:00.000Z',
+          }),
+        ],
+      }),
+    );
+    expect(merged.status).toBe(400);
+    expect((await api(server, 'GET', `/api/snippets/${ID1}`)).json).toEqual(before.json);
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
+  });
 });
 
 describe('server.export-cap-roundtrip', () => {
