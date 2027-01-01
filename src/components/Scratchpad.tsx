@@ -6,11 +6,13 @@ import type { ConfirmOptions } from '../App';
 export interface ScratchpadHandle {
   flush: () => Promise<void>;
   reset: (content: string) => void;
+  insertText: (text: string) => void;
 }
 
 interface ScratchpadProps {
   disabled?: boolean;
   onRequestConfirm: (options: ConfirmOptions) => void;
+  onQuickInsert?: () => void;
 }
 
 type SaveStatus = 'saved' | 'saving' | 'error';
@@ -35,7 +37,7 @@ function useDebouncedValue<T>(value: T, delayMs: number): T {
 }
 
 export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function Scratchpad(
-  { disabled = false, onRequestConfirm },
+  { disabled = false, onRequestConfirm, onQuickInsert },
   ref,
 ) {
   const [content, setContent] = useState('');
@@ -53,6 +55,8 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
   const inFlightValueRef = useRef<string | null>(null);
   const drainPromiseRef = useRef<Promise<void> | null>(null);
   const mountedRef = useRef(true);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const selectionRef = useRef<{ start: number; end: number } | null>(null);
 
   disabledRef.current = disabled;
 
@@ -152,6 +156,43 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
     }
   };
 
+  const captureSelection = (): void => {
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    if (typeof textarea.selectionStart === 'number' && typeof textarea.selectionEnd === 'number') {
+      selectionRef.current = { start: textarea.selectionStart, end: textarea.selectionEnd };
+    }
+  };
+
+  const insertText = (text: string): void => {
+    if (disabled || loading) return;
+    const current = contentRef.current;
+    const textarea = textareaRef.current;
+    const activeSelection =
+      textarea && document.activeElement === textarea && typeof textarea.selectionStart === 'number'
+        ? { start: textarea.selectionStart, end: textarea.selectionEnd }
+        : selectionRef.current;
+
+    if (activeSelection !== null) {
+      const start = Math.max(0, Math.min(activeSelection.start, current.length));
+      const end = Math.max(start, Math.min(activeSelection.end, current.length));
+      const nextContent = current.slice(0, start) + text + current.slice(end);
+      const nextCaret = start + text.length;
+      selectionRef.current = { start: nextCaret, end: nextCaret };
+      scheduleSave(nextContent);
+      requestAnimationFrame(() => {
+        if (textareaRef.current && document.activeElement === textareaRef.current) {
+          textareaRef.current.setSelectionRange(nextCaret, nextCaret);
+        }
+      });
+      return;
+    }
+
+    if (text === '') return;
+    const prefix = current.length > 0 && !current.endsWith('\n') ? '\n' : '';
+    scheduleSave(current + prefix + text);
+  };
+
   const reset = (nextContent: string): void => {
     if (timerRef.current) {
       clearTimeout(timerRef.current);
@@ -161,13 +202,14 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
     inputSeqRef.current += 1;
     contentRef.current = nextContent;
     savedRef.current = nextContent;
+    selectionRef.current = null;
     setContent(nextContent);
     setLoading(false);
     setLoadError(null);
     setStatusBoth('saved');
   };
 
-  useImperativeHandle(ref, () => ({ flush, reset }));
+  useImperativeHandle(ref, () => ({ flush, reset, insertText }));
 
   useEffect(() => {
     let cancelled = false;
@@ -251,6 +293,7 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
         }
         inputSeqRef.current += 1;
         contentRef.current = '';
+        selectionRef.current = null;
         setContent('');
         setStatusBoth('saving');
         await enqueue('');
@@ -311,8 +354,26 @@ export const Scratchpad = forwardRef<ScratchpadHandle, ScratchpadProps>(function
         <label className="form-field scratchpad-editor-field">
           <span className="field-label">Markdown</span>
           <textarea
+            ref={textareaRef}
             value={content}
-            onChange={(event) => handleChange(event.target.value)}
+            onChange={(event) => {
+              handleChange(event.target.value);
+              captureSelection();
+            }}
+            onFocus={captureSelection}
+            onSelect={captureSelection}
+            onKeyUp={captureSelection}
+            onMouseUp={captureSelection}
+            onClick={captureSelection}
+            onKeyDown={(event) => {
+              if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+                event.preventDefault();
+                if (!disabled && !loading) {
+                  captureSelection();
+                  onQuickInsert?.();
+                }
+              }
+            }}
             disabled={disabled || loading}
             placeholder="Start writing…"
             rows={12}

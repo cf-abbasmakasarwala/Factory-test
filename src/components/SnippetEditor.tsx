@@ -16,6 +16,7 @@ interface SnippetEditorProps {
   onDeleted: (id: string) => void;
   onMissing: (id: string) => void;
   onRequestConfirm: (options: ConfirmOptions) => void;
+  onInsertToScratchpad: (body: string) => void;
 }
 
 type BusyState = 'saving' | 'deleting' | 'pinning' | 'copying' | null;
@@ -63,7 +64,7 @@ function parseTags(value: string): { tags: string[]; error?: string } {
 }
 
 export const SnippetEditor = forwardRef<SnippetEditorHandle, SnippetEditorProps>(function SnippetEditor(
-  { snippet, draftId, disabled = false, onSaved, onDeleted, onMissing, onRequestConfirm },
+  { snippet, draftId, disabled = false, onSaved, onDeleted, onMissing, onRequestConfirm, onInsertToScratchpad },
   ref,
 ) {
   const [currentId, setCurrentId] = useState<string | null>(snippet?.id ?? null);
@@ -322,6 +323,14 @@ export const SnippetEditor = forwardRef<SnippetEditorHandle, SnippetEditorProps>
       </div>
 
       <div className="editor-actions">
+        <button
+          type="button"
+          className="btn btn-secondary"
+          onClick={() => onInsertToScratchpad(body)}
+          disabled={isBusy || disabled}
+        >
+          Insert into Scratchpad
+        </button>
         <button type="button" className="btn btn-text" onClick={() => void handleCopy()} disabled={isBusy || disabled}>
           {busy === 'copying' ? 'Copying…' : 'Copy'}
         </button>
