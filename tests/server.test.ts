@@ -1130,4 +1130,111 @@ describe('server.import-preview-and-merge', () => {
     expect((await api(server, 'GET', '/api/export?tag=%20%20')).status).toBe(400);
     expect((await api(server, 'GET', '/api/export?tag=work&tag=urgent')).status).toBe(400);
   });
+
+  it('supports wrapper envelope, rejects conflicting or repeated mode/policy params, and enforces 503 when degraded', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Local', body: 'Local body' }));
+    await api(server, 'PUT', '/api/scratchpad', { content: 'Local pad' });
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    const doc = importDoc({
+      snippets: [exportSnippet({ id: ID2, title: 'Wrapped', body: 'Wrapped body', revision: 1 })],
+      scratchpad: 'Wrapped pad',
+    });
+
+    // Conflicting query vs wrapper body -> 400 without mutating state
+    const conflictMode = await api(server, 'POST', '/api/import/preview?mode=replace', {
+      mode: 'merge',
+      document: doc,
+    });
+    expect(conflictMode.status).toBe(400);
+
+    const conflictPolicy = await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=keep', {
+      mode: 'merge',
+      scratchpadPolicy: 'append',
+      document: doc,
+    });
+    expect(conflictPolicy.status).toBe(400);
+
+    // Repeated mode / scratchpadPolicy query params -> 400
+    expect((await api(server, 'POST', '/api/import/preview?mode=merge&mode=replace', doc)).status).toBe(400);
+    expect(
+      (await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=keep&scratchpadPolicy=append', doc)).status,
+    ).toBe(400);
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+
+    // Valid wrapper envelope works for both preview and import
+    const wrappedPreview = await api(server, 'POST', '/api/import/preview', {
+      mode: 'merge',
+      scratchpadPolicy: 'append',
+      document: doc,
+    });
+    expect(wrappedPreview.status).toBe(200);
+    expect(wrappedPreview.json).toMatchObject({ valid: true, creates: 1, updates: 0, skipped: 0, conflicts: [] });
+
+    const wrappedImport = await api(server, 'POST', '/api/import', {
+      mode: 'merge',
+      scratchpadPolicy: 'append',
+      document: doc,
+    });
+    expect(wrappedImport.status).toBe(200);
+    expect(wrappedImport.json).toMatchObject({ ok: true, creates: 1 });
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Local pad\n\nWrapped pad');
+
+    // Degraded store returns 503 on preview, import, and tag-filtered export
+    const degradedServer = await startServer({
+      setUp: async (dataFile) => {
+        await fs.mkdir(path.dirname(dataFile), { recursive: true });
+        await fs.writeFile(dataFile, '{corrupt json', 'utf8');
+      },
+    });
+    expect((await api(degradedServer, 'POST', '/api/import/preview', doc)).status).toBe(503);
+    expect((await api(degradedServer, 'POST', '/api/import', doc)).status).toBe(503);
+    expect((await api(degradedServer, 'GET', '/api/export?tag=work')).status).toBe(503);
+  });
+
+  it('rejects strictly older updatedAt as conflict, nested prototype-pollution keys, and raw >5 MiB bodies', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Local', body: 'Local body' }));
+    const local1 = (await api(server, 'GET', `/api/snippets/${ID1}`)).json.snippet;
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    // Strictly older updatedAt -> conflict, local untouched
+    const olderDoc = importDoc({
+      snippets: [
+        exportSnippet({
+          id: ID1,
+          title: 'Older incoming',
+          body: 'Older body',
+          updatedAt: '2000-01-01T00:00:00.000Z',
+          revision: 1,
+        }),
+      ],
+    });
+    const mergeOlder = await api(server, 'POST', '/api/import?mode=merge', olderDoc);
+    expect(mergeOlder.status).toBe(200);
+    expect(mergeOlder.json).toMatchObject({ ok: true, creates: 0, updates: 0, skipped: 0 });
+    expect(mergeOlder.json.conflicts).toHaveLength(1);
+    expect(mergeOlder.json.conflicts[0].id).toBe(ID1);
+    expect((await api(server, 'GET', `/api/snippets/${ID1}`)).json.snippet).toEqual(local1);
+
+    // Nested prototype-pollution key inside snippets[0]
+    const nestedProto =
+      '{"version":1,"nextRevision":2,"snippets":[{"id":"' +
+      ID2 +
+      '","title":"T","body":"B","tags":[],"pinned":false,"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","revision":1,"__proto__":{"polluted":true}}],"scratchpad":""}';
+    expect((await api(server, 'POST', '/api/import/preview', nestedProto)).status).toBe(400);
+    expect((await api(server, 'POST', '/api/import', nestedProto)).status).toBe(400);
+
+    // Raw HTTP body > MAX_IMPORT_BYTES returns 413 on both preview and import
+    const oversizedBody = JSON.stringify(
+      importDoc({
+        snippets: [],
+        scratchpad: 'x'.repeat(MAX_IMPORT_BYTES + 1024),
+      }),
+    );
+    expect((await api(server, 'POST', '/api/import/preview', oversizedBody)).status).toBe(413);
+    expect((await api(server, 'POST', '/api/import', oversizedBody)).status).toBe(413);
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+  });
 });

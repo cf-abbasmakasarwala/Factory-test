@@ -282,6 +282,7 @@ describe('integration.process-lifecycle', () => {
         expect((await api(server.baseUrl, 'POST', '/api/snippets', snippetInput())).status).toBe(503);
         expect((await api(server.baseUrl, 'PUT', '/api/scratchpad', { content: 'x' })).status).toBe(503);
         expect((await api(server.baseUrl, 'POST', '/api/import', { version: 1 })).status).toBe(503);
+        expect((await api(server.baseUrl, 'POST', '/api/import/preview', { version: 1 })).status).toBe(503);
         expect((await api(server.baseUrl, 'GET', '/api/export')).status).toBe(503);
 
         expect(await fs.readFile(dataFile)).toEqual(beforeBytes);
@@ -453,6 +454,229 @@ describe('integration.boundaries', () => {
         expect((await api(restarted.baseUrl, 'GET', '/api/scratchpad')).json.content).toBe('Local pad\n\nImported pad');
       } finally {
         await restarted.stop();
+      }
+    },
+    20000,
+  );
+
+  it(
+    'keeps disk state byte-for-byte unchanged on preview, security rejections, and supports wrapper + replace-mode imports',
+    async () => {
+      const dir = await tempDir();
+      const dataFile = path.join(dir, 'data', 'app-data.json');
+      const server = await startProcessServer(dataFile);
+      try {
+        await api(server.baseUrl, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Original', tags: ['alpha'] }));
+        await api(server.baseUrl, 'PUT', '/api/scratchpad', { content: 'Initial pad' });
+        const baselineDisk = await fs.readFile(dataFile, 'utf8');
+
+        const importDoc = {
+          version: 1,
+          nextRevision: 4,
+          snippets: [
+            {
+              id: ID2,
+              title: 'Replacement',
+              body: 'New body',
+              tags: ['beta'],
+              pinned: true,
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-02T00:00:00.000Z',
+              revision: 2,
+            },
+          ],
+          scratchpad: 'Replaced pad',
+        };
+
+        // Preview in both replace and merge modes must not mutate disk or in-memory state.
+        const previewReplace = await api(server.baseUrl, 'POST', '/api/import/preview?mode=replace', importDoc);
+        expect(previewReplace.status).toBe(200);
+        expect(previewReplace.json).toMatchObject({ valid: true, creates: 1, updates: 0, skipped: 0, conflicts: [] });
+
+        const previewWrapper = await api(server.baseUrl, 'POST', '/api/import/preview', {
+          mode: 'merge',
+          scratchpadPolicy: 'keep',
+          document: importDoc,
+        });
+        expect(previewWrapper.status).toBe(200);
+        expect(previewWrapper.json).toMatchObject({ valid: true, creates: 1, updates: 0, skipped: 0, conflicts: [] });
+
+        // Security & envelope error rejections must not mutate disk state.
+        const protoPayload = '{"version":1,"nextRevision":1,"snippets":[],"scratchpad":"","__proto__":{"polluted":true}}';
+        expect((await api(server.baseUrl, 'POST', '/api/import/preview', protoPayload)).status).toBe(400);
+        expect((await api(server.baseUrl, 'POST', '/api/import', protoPayload)).status).toBe(400);
+
+        let deeplyNested = '{"a":1}';
+        for (let i = 0; i < 20; i += 1) {
+          deeplyNested = `{"nested":${deeplyNested}}`;
+        }
+        expect((await api(server.baseUrl, 'POST', '/api/import/preview', deeplyNested)).status).toBe(400);
+        expect(
+          (
+            await api(server.baseUrl, 'POST', '/api/import/preview?mode=merge', {
+              mode: 'replace',
+              document: importDoc,
+            })
+          ).status,
+        ).toBe(400);
+        expect(
+          (
+            await api(server.baseUrl, 'POST', '/api/import/preview', JSON.stringify(importDoc), {
+              'Content-Type': 'text/plain',
+            })
+          ).status,
+        ).toBe(415);
+
+        expect(await fs.readFile(dataFile, 'utf8')).toBe(baselineDisk);
+        expect(await tempFiles(path.dirname(dataFile))).toEqual([]);
+
+        // Backward-compatible raw ExportDocument import (no mode) replaces state and persists across restart.
+        const replaced = await api(server.baseUrl, 'POST', '/api/import', importDoc);
+        expect(replaced.status).toBe(200);
+        expect(replaced.json).toEqual({ ok: true });
+        expect(await tempFiles(path.dirname(dataFile))).toEqual([]);
+      } finally {
+        await server.stop();
+      }
+
+      const restarted = await startProcessServer(dataFile);
+      try {
+        const snippets = (await api(restarted.baseUrl, 'GET', '/api/snippets')).json.snippets;
+        expect(snippets).toHaveLength(1);
+        expect(snippets[0]).toMatchObject({ id: ID2, title: 'Replacement', pinned: true, revision: 2 });
+        expect((await api(restarted.baseUrl, 'GET', '/api/scratchpad')).json.content).toBe('Replaced pad');
+      } finally {
+        await restarted.stop();
+      }
+    },
+    20000,
+  );
+
+  it(
+    'resolves merge conflicts/duplicates, scratchpad policies, concurrent writes, and tag-filtered export boundaries',
+    async () => {
+      const dir = await tempDir();
+      const dataFile = path.join(dir, 'data', 'app-data.json');
+      const server = await startProcessServer(dataFile);
+      try {
+        const id3 = '33333333-3333-4333-8333-333333333333';
+        const id4 = '44444444-4444-4444-8444-444444444444';
+
+        const c1 = await api(
+          server.baseUrl,
+          'POST',
+          '/api/snippets',
+          snippetInput({ id: ID1, title: 'Same', body: 'Same body', tags: ['Alpha'] }),
+        );
+        const c2 = await api(
+          server.baseUrl,
+          'POST',
+          '/api/snippets',
+          snippetInput({ id: ID2, title: 'Old local', body: 'Old body', tags: ['Alphabet'] }),
+        );
+        await api(
+          server.baseUrl,
+          'POST',
+          '/api/snippets',
+          snippetInput({ id: id3, title: 'Newer local', body: 'Keep me', tags: ['Alpha'] }),
+        );
+        await api(server.baseUrl, 'PUT', '/api/scratchpad', { content: 'Keep local pad' });
+
+        const sameSnippet = c1.json.snippet;
+        const mergeDoc = {
+          version: 1,
+          nextRevision: 10,
+          snippets: [
+            // Identical content -> skipped
+            { ...sameSnippet },
+            // Strictly newer updatedAt -> updated
+            {
+              id: ID2,
+              title: 'Updated remote',
+              body: 'Updated body',
+              tags: ['Alphabet'],
+              pinned: false,
+              createdAt: c2.json.snippet.createdAt,
+              updatedAt: '2099-01-01T00:00:00.000Z',
+              revision: 1,
+            },
+            // Older updatedAt with differing content -> conflict (local untouched)
+            {
+              id: id3,
+              title: 'Stale remote',
+              body: 'Should not overwrite',
+              tags: ['Alpha'],
+              pinned: false,
+              createdAt: '2020-01-01T00:00:00.000Z',
+              updatedAt: '2020-01-01T00:00:00.000Z',
+              revision: 1,
+            },
+            // New ID + intra-file duplicate ID -> first wins, second in conflicts
+            {
+              id: id4,
+              title: 'First wins',
+              body: 'Winner body',
+              tags: ['Beta'],
+              pinned: false,
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-02T00:00:00.000Z',
+              revision: 1,
+            },
+            {
+              id: id4,
+              title: 'Second duplicate',
+              body: 'Ignored duplicate',
+              tags: ['Beta'],
+              pinned: false,
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-03T00:00:00.000Z',
+              revision: 2,
+            },
+          ],
+          scratchpad: 'Ignored because default policy is keep',
+        };
+
+        // Run merge import (default scratchpadPolicy=keep) concurrently with a scratchpad read/write check.
+        const [merged, listAfter] = await Promise.all([
+          api(server.baseUrl, 'POST', '/api/import?mode=merge', mergeDoc),
+          api(server.baseUrl, 'GET', '/api/snippets'),
+        ]);
+        expect(merged.status).toBe(200);
+        expect(merged.json).toMatchObject({ ok: true, creates: 1, updates: 1, skipped: 1 });
+        expect(merged.json.conflicts.map((c: any) => c.id)).toEqual([id3, id4]);
+        expect(listAfter.status).toBe(200);
+
+        expect((await api(server.baseUrl, 'GET', '/api/scratchpad')).json.content).toBe('Keep local pad');
+        expect((await api(server.baseUrl, 'GET', `/api/snippets/${id3}`)).json.snippet.title).toBe('Newer local');
+        expect((await api(server.baseUrl, 'GET', `/api/snippets/${id4}`)).json.snippet.title).toBe('First wins');
+
+        // scratchpadPolicy=replace with empty string clears scratchpad.
+        const clearPad = await api(server.baseUrl, 'POST', '/api/import?mode=merge&scratchpadPolicy=replace', {
+          version: 1,
+          nextRevision: 1,
+          snippets: [],
+          scratchpad: '',
+        });
+        expect(clearPad.status).toBe(200);
+        expect((await api(server.baseUrl, 'GET', '/api/scratchpad')).json.content).toBe('');
+
+        // Tag-filtered export: trimmed case-insensitive exact match (alpha != Alphabet), valid nextRevision, 400 on blank/repeated.
+        const exportAlpha = await api(server.baseUrl, 'GET', '/api/export?tag=%20aLpHa%20');
+        expect(exportAlpha.status).toBe(200);
+        expect(exportAlpha.json.version).toBe(1);
+        expect(exportAlpha.json.snippets.map((s: any) => s.id).sort()).toEqual([ID1, id3]);
+        const maxRev = Math.max(...exportAlpha.json.snippets.map((s: any) => s.revision));
+        expect(exportAlpha.json.nextRevision).toBeGreaterThan(maxRev);
+
+        const exportNone = await api(server.baseUrl, 'GET', '/api/export?tag=nonexistent');
+        expect(exportNone.status).toBe(200);
+        expect(exportNone.json.snippets).toEqual([]);
+
+        expect((await api(server.baseUrl, 'GET', '/api/export?tag=%20%20')).status).toBe(400);
+        expect((await api(server.baseUrl, 'GET', '/api/export?tag=alpha&tag=beta')).status).toBe(400);
+        expect(await tempFiles(path.dirname(dataFile))).toEqual([]);
+      } finally {
+        await server.stop();
       }
     },
     20000,

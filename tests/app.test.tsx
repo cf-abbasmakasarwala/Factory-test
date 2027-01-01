@@ -1068,6 +1068,43 @@ describe('ui.import-export', () => {
     expect(scratchpadInput()).toHaveValue('remote pad');
   });
 
+  it('recomputes preview when switching mode inside the modal and toggles the replace warning', async () => {
+    const api = createFakeApi({ snippets: [makeSnippet({ id: ID1, title: 'Existing' })], scratchpad: 'local pad' });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    const incoming = {
+      version: 1,
+      nextRevision: 2,
+      snippets: [makeSnippet({ id: ID2, title: 'Incoming', revision: 1 })],
+      scratchpad: 'incoming pad',
+    };
+    const file = new File([JSON.stringify(incoming)], 'switch.json', { type: 'application/json' });
+    fireEvent.change(screen.getByLabelText('Import JSON file'), { target: { files: [file] } });
+
+    const dialog = await screen.findByRole('dialog', { name: /Import Preview: switch\.json/i });
+    expect(within(dialog).getByText(/Replace mode will overwrite/i)).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Preview scratchpad policy')).not.toBeInTheDocument();
+
+    // Switch from Replace to Merge inside the modal
+    await user.selectOptions(within(dialog).getByLabelText('Preview import mode'), 'merge');
+    await waitFor(() =>
+      expect(api.calls.some((call) => call.url === '/api/import/preview?mode=merge&scratchpadPolicy=keep')).toBe(true),
+    );
+    expect(within(dialog).queryByText(/Replace mode will overwrite/i)).not.toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Preview scratchpad policy')).toBeInTheDocument();
+
+    // Switch back to Replace inside the modal
+    await user.selectOptions(within(dialog).getByLabelText('Preview import mode'), 'replace');
+    await waitFor(() =>
+      expect(api.calls.filter((call) => call.url === '/api/import/preview?mode=replace')).toHaveLength(2),
+    );
+    expect(within(dialog).getByText(/Replace mode will overwrite/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(api.calls.filter((call) => call.url.startsWith('/api/import?'))).toHaveLength(0);
+  });
+
   it('rejects invalid import files and leaves data unchanged', async () => {
     const api = createFakeApi({ snippets: [makeSnippet({ title: 'Keep' })], scratchpad: 'keep' });
     await renderLoaded();
