@@ -1,10 +1,44 @@
 export const MAX_IMPORT_BYTES = 5 * 1024 * 1024;
 export const MAX_STATE_BYTES = 5 * 1024 * 1024;
+export const MAX_JSON_DEPTH = 16;
 export const MAX_TITLE_LENGTH = 200;
 export const MAX_BODY_LENGTH = 100000;
 export const MAX_TAGS = 20;
 export const MAX_TAG_LENGTH = 50;
 export const MAX_REVISION = Number.MAX_SAFE_INTEGER - 1;
+
+export type ImportMode = 'replace' | 'merge';
+export type ScratchpadPolicy = 'keep' | 'append' | 'replace';
+
+export interface ImportConflict {
+  id: string;
+  reason: string;
+}
+
+export interface ImportPreviewResult {
+  valid: true;
+  creates: number;
+  updates: number;
+  skipped: number;
+  conflicts: ImportConflict[];
+  estimatedBytes: number;
+}
+
+export interface ImportResult {
+  ok: true;
+  creates?: number;
+  updates?: number;
+  skipped?: number;
+  conflicts?: ImportConflict[];
+}
+
+export interface MergePlanResult {
+  nextState: AppState;
+  creates: number;
+  updates: number;
+  skipped: number;
+  conflicts: ImportConflict[];
+}
 
 const FIXED_EXPORTED_AT = '1970-01-01T00:00:00.000Z';
 const ISO_DATE_TIME_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/;
@@ -251,7 +285,35 @@ function validateSnippetObject(raw: unknown): Snippet {
   };
 }
 
-function validateStateParts(raw: Record<string, unknown>): AppState {
+const FORBIDDEN_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+/** Rejects prototype-pollution keys and JSON structures deeper than maxDepth. */
+export function assertSafeJsonStructure(value: unknown, maxDepth = MAX_JSON_DEPTH): void {
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    if (current.depth > maxDepth) {
+      throw new ValidationError('JSON payload exceeds maximum nesting depth.');
+    }
+    const { node, depth } = current;
+    if (Array.isArray(node)) {
+      for (let index = 0; index < node.length; index += 1) {
+        stack.push({ node: node[index], depth: depth + 1 });
+      }
+      continue;
+    }
+    if (isRecord(node)) {
+      for (const key of Object.getOwnPropertyNames(node)) {
+        if (FORBIDDEN_JSON_KEYS.has(key)) {
+          throw new ValidationError(`Unsafe property name in JSON payload: ${key}.`);
+        }
+        stack.push({ node: node[key], depth: depth + 1 });
+      }
+    }
+  }
+}
+
+function validateStateParts(raw: Record<string, unknown>, options: { allowDuplicateIds?: boolean } = {}): AppState {
   if (raw.version !== 1) {
     throw new ValidationError('Only data version 1 is supported.', { version: 'Unsupported version.' });
   }
@@ -268,14 +330,16 @@ function validateStateParts(raw: Record<string, unknown>): AppState {
   const revisions = new Set<number>();
   for (const entry of raw.snippets) {
     const snippet = validateSnippetObject(entry);
-    if (ids.has(snippet.id)) {
-      throw new ValidationError('Snippet ids must be unique.', { snippets: 'Duplicate snippet id.' });
+    if (!options.allowDuplicateIds) {
+      if (ids.has(snippet.id)) {
+        throw new ValidationError('Snippet ids must be unique.', { snippets: 'Duplicate snippet id.' });
+      }
+      if (revisions.has(snippet.revision)) {
+        throw new ValidationError('Snippet revisions must be unique.', { snippets: 'Duplicate snippet revision.' });
+      }
+      ids.add(snippet.id);
+      revisions.add(snippet.revision);
     }
-    if (revisions.has(snippet.revision)) {
-      throw new ValidationError('Snippet revisions must be unique.', { snippets: 'Duplicate snippet revision.' });
-    }
-    ids.add(snippet.id);
-    revisions.add(snippet.revision);
     snippets.push(snippet);
   }
 
@@ -301,7 +365,7 @@ export function validateStoredState(raw: unknown): AppState {
   return validateStateParts(raw);
 }
 
-export function validateImportDocument(raw: unknown): AppState {
+export function validateImportDocument(raw: unknown, options: { allowDuplicateIds?: boolean } = {}): AppState {
   if (!isRecord(raw)) throw new ValidationError('Import file must contain a JSON object.');
   const allowed = new Set(['version', 'exportedAt', 'nextRevision', 'snippets', 'scratchpad']);
   for (const key of Object.keys(raw)) {
@@ -317,15 +381,151 @@ export function validateImportDocument(raw: unknown): AppState {
   for (const key of ['version', 'nextRevision', 'snippets', 'scratchpad']) {
     if (!(key in raw)) throw new ValidationError(`Import is missing field: ${key}.`);
   }
-  return validateStateParts(raw);
+  return validateStateParts(raw, options);
 }
 
-export function createExportDocument(state: AppState, exportedAt: string): ExportDocument {
+function snippetsContentEqual(a: Snippet, b: Snippet): boolean {
+  return (
+    a.title === b.title &&
+    a.body === b.body &&
+    a.pinned === b.pinned &&
+    a.tags.length === b.tags.length &&
+    a.tags.every((tag, index) => tag === b.tags[index])
+  );
+}
+
+function resolveScratchpad(existing: string, incoming: string, policy: ScratchpadPolicy): string {
+  if (policy === 'keep') return existing;
+  if (policy === 'replace') return incoming;
+  if (existing.length > 0 && incoming.length > 0) return `${existing}\n\n${incoming}`;
+  if (incoming.length > 0) return incoming;
+  return existing;
+}
+
+/** Computes a deterministic merge or replace plan without mutating currentState. */
+export function computeMergePlan(
+  currentState: AppState,
+  incomingDoc: AppState,
+  mode: ImportMode,
+  scratchpadPolicy: ScratchpadPolicy,
+  nowIso: string,
+): MergePlanResult {
+  if (mode === 'replace') {
+    const existingById = new Map(currentState.snippets.map((snippet) => [snippet.id, snippet]));
+    let creates = 0;
+    let updates = 0;
+    let skipped = 0;
+    for (const incoming of incomingDoc.snippets) {
+      const local = existingById.get(incoming.id);
+      if (!local) {
+        creates += 1;
+      } else if (snippetsContentEqual(local, incoming)) {
+        skipped += 1;
+      } else {
+        updates += 1;
+      }
+    }
+    return {
+      nextState: {
+        version: 1,
+        nextRevision: incomingDoc.nextRevision,
+        snippets: incomingDoc.snippets.map((snippet) => ({ ...snippet, tags: [...snippet.tags] })),
+        scratchpad: incomingDoc.scratchpad,
+      },
+      creates,
+      updates,
+      skipped,
+      conflicts: [],
+    };
+  }
+
+  let nextRevision = currentState.nextRevision;
+  const mergedSnippets = currentState.snippets.map((snippet) => ({ ...snippet, tags: [...snippet.tags] }));
+  const indexById = new Map<string, number>();
+  mergedSnippets.forEach((snippet, index) => indexById.set(snippet.id, index));
+
+  const seenIncoming = new Set<string>();
+  let creates = 0;
+  let updates = 0;
+  let skipped = 0;
+  const conflicts: ImportConflict[] = [];
+
+  for (const incoming of incomingDoc.snippets) {
+    if (seenIncoming.has(incoming.id)) {
+      conflicts.push({ id: incoming.id, reason: 'Duplicate snippet ID in import file.' });
+      continue;
+    }
+    seenIncoming.add(incoming.id);
+
+    const existingIndex = indexById.get(incoming.id);
+    if (existingIndex === undefined) {
+      if (nextRevision >= MAX_REVISION) {
+        throw new AppError(400, 'Revision limit reached. Export your data and start a new data file.');
+      }
+      mergedSnippets.push({
+        ...incoming,
+        tags: [...incoming.tags],
+        revision: nextRevision,
+      });
+      indexById.set(incoming.id, mergedSnippets.length - 1);
+      nextRevision += 1;
+      creates += 1;
+      continue;
+    }
+
+    const local = mergedSnippets[existingIndex];
+    if (snippetsContentEqual(local, incoming)) {
+      skipped += 1;
+      continue;
+    }
+
+    if (Date.parse(incoming.updatedAt) > Date.parse(local.updatedAt)) {
+      if (nextRevision >= MAX_REVISION) {
+        throw new AppError(400, 'Revision limit reached. Export your data and start a new data file.');
+      }
+      mergedSnippets[existingIndex] = {
+        ...incoming,
+        tags: [...incoming.tags],
+        createdAt: local.createdAt,
+        updatedAt: nowIso,
+        revision: nextRevision,
+      };
+      nextRevision += 1;
+      updates += 1;
+    } else {
+      conflicts.push({ id: incoming.id, reason: 'Local snippet has newer or equal updatedAt.' });
+    }
+  }
+
+  const scratchpad = resolveScratchpad(currentState.scratchpad, incomingDoc.scratchpad, scratchpadPolicy);
+  return {
+    nextState: {
+      version: 1,
+      nextRevision,
+      snippets: mergedSnippets,
+      scratchpad,
+    },
+    creates,
+    updates,
+    skipped,
+    conflicts,
+  };
+}
+
+export function createExportDocument(state: AppState, exportedAt: string, tag?: string): ExportDocument {
+  const normalizedTag = tag !== undefined ? tag.trim().toLowerCase() : undefined;
+  const snippets =
+    normalizedTag !== undefined
+      ? state.snippets
+          .filter((snippet) => snippet.tags.some((entry) => entry.toLowerCase() === normalizedTag))
+          .map((snippet) => ({ ...snippet, tags: [...snippet.tags] }))
+      : state.snippets.map((snippet) => ({ ...snippet, tags: [...snippet.tags] }));
+
   return {
     version: 1,
     exportedAt,
     nextRevision: state.nextRevision,
-    snippets: state.snippets.map((snippet) => ({ ...snippet, tags: [...snippet.tags] })),
+    snippets,
     scratchpad: state.scratchpad,
   };
 }

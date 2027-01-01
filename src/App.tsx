@@ -6,6 +6,10 @@ import {
   getStatus,
   importData,
   listSnippets,
+  previewImport,
+  type ImportMode,
+  type ImportPreviewResult,
+  type ScratchpadPolicy,
   type Snippet,
 } from './api';
 import { Scratchpad, type ScratchpadHandle } from './components/Scratchpad';
@@ -145,6 +149,149 @@ function downloadBlob(blob: Blob, filename: string): void {
   setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
+interface ImportModalState {
+  fileName: string;
+  document: unknown;
+  preview: ImportPreviewResult;
+  trigger: HTMLElement | null;
+}
+
+interface ImportPreviewDialogProps {
+  modal: ImportModalState;
+  mode: ImportMode;
+  scratchpadPolicy: ScratchpadPolicy;
+  busy: boolean;
+  error: string | null;
+  onChangeMode: (mode: ImportMode) => void;
+  onChangePolicy: (policy: ScratchpadPolicy) => void;
+  onConfirm: () => Promise<void>;
+  onClose: () => void;
+}
+
+function ImportPreviewDialog({
+  modal,
+  mode,
+  scratchpadPolicy,
+  busy,
+  error,
+  onChangeMode,
+  onChangePolicy,
+  onConfirm,
+  onClose,
+}: ImportPreviewDialogProps) {
+  const titleId = useId();
+  const confirmRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    confirmRef.current?.focus();
+    return () => {
+      if (modal.trigger && modal.trigger.isConnected) modal.trigger.focus();
+    };
+  }, [modal.trigger]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && !busy) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [busy, onClose]);
+
+  const { preview } = modal;
+
+  return (
+    <div className="popup-backdrop">
+      <div
+        className="confirm-popup import-preview-popup"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+      >
+        <h2 id={titleId}>Import Preview: {modal.fileName}</h2>
+        <div className="import-preview-controls">
+          <label>
+            Mode
+            <select
+              aria-label="Preview import mode"
+              className="import-select"
+              value={mode}
+              disabled={busy}
+              onChange={(event) => onChangeMode(event.target.value as ImportMode)}
+            >
+              <option value="replace">Replace</option>
+              <option value="merge">Merge</option>
+            </select>
+          </label>
+          {mode === 'merge' && (
+            <label>
+              Scratchpad policy
+              <select
+                aria-label="Preview scratchpad policy"
+                className="import-select"
+                value={scratchpadPolicy}
+                disabled={busy}
+                onChange={(event) => onChangePolicy(event.target.value as ScratchpadPolicy)}
+              >
+                <option value="keep">Keep existing</option>
+                <option value="append">Append</option>
+                <option value="replace">Replace</option>
+              </select>
+            </label>
+          )}
+        </div>
+
+        {mode === 'replace' && (
+          <p className="banner banner-warning" role="note">
+            Warning: Replace mode will overwrite all existing local snippets and scratchpad.
+          </p>
+        )}
+
+        {error && (
+          <p className="banner banner-error" role="alert">
+            {error}
+          </p>
+        )}
+
+        <div className="import-preview-summary">
+          <div>Creates: {preview.creates}</div>
+          <div>Updates: {preview.updates}</div>
+          <div>Skipped: {preview.skipped}</div>
+          <div>Conflicts: {preview.conflicts.length}</div>
+          <div>Estimated size: {preview.estimatedBytes} bytes</div>
+        </div>
+
+        {preview.conflicts.length > 0 && (
+          <ul className="import-conflicts-list">
+            {preview.conflicts.map((conflict, index) => (
+              <li key={`${conflict.id}-${index}`}>
+                {conflict.id}: {conflict.reason}
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="confirm-actions">
+          <button
+            ref={confirmRef}
+            type="button"
+            className={mode === 'replace' ? 'btn btn-confirm-danger' : 'btn btn-primary'}
+            onClick={() => void onConfirm()}
+            disabled={busy || error !== null}
+          >
+            {busy ? 'Importing…' : 'Confirm import'}
+          </button>
+          <button type="button" className="btn btn-text" onClick={onClose} disabled={busy}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [loading, setLoading] = useState(true);
@@ -156,6 +303,11 @@ export default function App() {
   const [pageNotice, setPageNotice] = useState<string | null>(null);
   const [importing, setImporting] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [importMode, setImportMode] = useState<ImportMode>('replace');
+  const [scratchpadPolicy, setScratchpadPolicy] = useState<ScratchpadPolicy>('keep');
+  const [importModal, setImportModal] = useState<ImportModalState | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<{ options: ConfirmOptions; trigger: HTMLElement | null } | null>(
     null,
   );
@@ -269,8 +421,10 @@ export default function App() {
       setPageError('Import file must be 5 MB or smaller.');
       return;
     }
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setPageError(null);
     setPageNotice(null);
+    setPreviewError(null);
     setImporting(true);
     try {
       const text = await readFileText(file);
@@ -280,18 +434,61 @@ export default function App() {
       } catch {
         throw new Error('Import file is not valid JSON.');
       }
+      const preview = await previewImport(parsed, {
+        mode: importMode,
+        scratchpadPolicy: importMode === 'merge' ? scratchpadPolicy : undefined,
+      });
+      setImportModal({ fileName: file.name, document: parsed, preview, trigger });
+    } catch (error) {
+      setPageError(error instanceof Error ? error.message : 'Import preview failed.');
+    } finally {
+      setImporting(false);
+    }
+  };
+
+  const recomputePreview = async (nextMode: ImportMode, nextPolicy: ScratchpadPolicy): Promise<void> => {
+    if (!importModal) return;
+    setPreviewBusy(true);
+    setPreviewError(null);
+    try {
+      const preview = await previewImport(importModal.document, {
+        mode: nextMode,
+        scratchpadPolicy: nextMode === 'merge' ? nextPolicy : undefined,
+      });
+      setImportModal((current) => (current ? { ...current, preview } : null));
+    } catch (error) {
+      setPreviewError(error instanceof Error ? error.message : 'Import preview failed.');
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
+
+  const handleConfirmImport = async (): Promise<void> => {
+    if (!importModal || previewBusy) return;
+    const docToImport = importModal.document;
+    setPreviewBusy(true);
+    setImporting(true);
+    setPageError(null);
+    setPageNotice(null);
+    try {
       await snippetEditorRef.current?.quiesce();
       await scratchpadRef.current?.flush();
-      await importData(parsed);
+      await importData(docToImport, {
+        mode: importMode,
+        scratchpadPolicy: importMode === 'merge' ? scratchpadPolicy : undefined,
+      });
       const [loadedSnippets, loadedScratchpad] = await Promise.all([listSnippets(), getScratchpad()]);
       setSnippets(sortSnippets(loadedSnippets));
       setSelectedId(null);
       setSelectionKey(null);
       scratchpadRef.current?.reset(loadedScratchpad);
+      setImportModal(null);
       setPageNotice('Imported.');
     } catch (error) {
+      setImportModal(null);
       setPageError(error instanceof Error ? error.message : 'Import failed.');
     } finally {
+      setPreviewBusy(false);
       setImporting(false);
     }
   };
@@ -311,6 +508,29 @@ export default function App() {
           >
             {exporting ? 'Exporting…' : 'Export'}
           </button>
+          <select
+            aria-label="Import mode"
+            className="import-select"
+            value={importMode}
+            disabled={mutationsDisabled || importing || loading}
+            onChange={(event) => setImportMode(event.target.value as ImportMode)}
+          >
+            <option value="replace">Replace</option>
+            <option value="merge">Merge</option>
+          </select>
+          {importMode === 'merge' && (
+            <select
+              aria-label="Scratchpad policy"
+              className="import-select"
+              value={scratchpadPolicy}
+              disabled={mutationsDisabled || importing || loading}
+              onChange={(event) => setScratchpadPolicy(event.target.value as ScratchpadPolicy)}
+            >
+              <option value="keep">Keep existing</option>
+              <option value="append">Append</option>
+              <option value="replace">Replace</option>
+            </select>
+          )}
           <button
             type="button"
             className="btn btn-secondary"
@@ -387,6 +607,31 @@ export default function App() {
       <section className="panel scratchpad-panel">
         <Scratchpad ref={scratchpadRef} disabled={mutationsDisabled} onRequestConfirm={requestConfirm} />
       </section>
+
+      {importModal && (
+        <ImportPreviewDialog
+          modal={importModal}
+          mode={importMode}
+          scratchpadPolicy={scratchpadPolicy}
+          busy={previewBusy}
+          error={previewError}
+          onChangeMode={(nextMode) => {
+            setImportMode(nextMode);
+            void recomputePreview(nextMode, scratchpadPolicy);
+          }}
+          onChangePolicy={(nextPolicy) => {
+            setScratchpadPolicy(nextPolicy);
+            void recomputePreview(importMode, nextPolicy);
+          }}
+          onConfirm={handleConfirmImport}
+          onClose={() => {
+            if (!previewBusy) {
+              setImportModal(null);
+              setPreviewError(null);
+            }
+          }}
+        />
+      )}
 
       {confirmState && (
         <ConfirmPopup options={confirmState.options} trigger={confirmState.trigger} onClose={() => setConfirmState(null)} />

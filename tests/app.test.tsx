@@ -194,30 +194,37 @@ function createFakeApi(
       return response({ ok: true, content: scratchpad });
     }
 
-    if (url === '/api/export' && method === 'GET') {
+    const [pathname, queryString = ''] = url.split('?');
+    const searchParams = new URLSearchParams(queryString);
+
+    if (pathname === '/api/export' && method === 'GET') {
+      const tag = searchParams.get('tag')?.trim().toLowerCase();
+      const exportedSnippets = tag
+        ? sortSnippets(snippets).filter((snippet) => snippet.tags.some((t) => t.toLowerCase() === tag))
+        : sortSnippets(snippets);
       return response({
         version: 1,
         exportedAt: '2026-01-05T00:00:00.000Z',
         nextRevision,
-        snippets: sortSnippets(snippets),
+        snippets: exportedSnippets,
         scratchpad,
       });
     }
 
-    if (url === '/api/import' && method === 'POST') {
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        return response({ error: 'Import file must contain a JSON object.' }, 400);
+    const validateImportBody = (doc: any): string | null => {
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
+        return 'Import file must contain a JSON object.';
       }
       const allowed = new Set(['version', 'exportedAt', 'nextRevision', 'snippets', 'scratchpad']);
-      for (const key of Object.keys(body)) {
-        if (!allowed.has(key)) return response({ error: `Unknown import field: ${key}.` }, 400);
+      for (const key of Object.keys(doc)) {
+        if (!allowed.has(key)) return `Unknown import field: ${key}.`;
       }
-      if (body.version !== 1) return response({ error: 'Only data version 1 is supported.' }, 400);
-      if (!Array.isArray(body.snippets) || typeof body.scratchpad !== 'string') {
-        return response({ error: 'Import fields are invalid.' }, 400);
+      if (doc.version !== 1) return 'Only data version 1 is supported.';
+      if (!Array.isArray(doc.snippets) || typeof doc.scratchpad !== 'string') {
+        return 'Import fields are invalid.';
       }
       if (
-        body.snippets.some(
+        doc.snippets.some(
           (snippet: any) =>
             !snippet ||
             typeof snippet.id !== 'string' ||
@@ -226,7 +233,67 @@ function createFakeApi(
             !Array.isArray(snippet.tags),
         )
       ) {
-        return response({ error: 'Snippet fields are invalid.' }, 400);
+        return 'Snippet fields are invalid.';
+      }
+      return null;
+    };
+
+    if (pathname === '/api/import/preview' && method === 'POST') {
+      const errorMsg = validateImportBody(body);
+      if (errorMsg) return response({ error: errorMsg }, 400);
+      const mode = searchParams.get('mode') ?? 'replace';
+      const existingIds = new Set(snippets.map((s) => s.id));
+      let creates = 0;
+      let updates = 0;
+      let skipped = 0;
+      for (const incoming of body.snippets as Snippet[]) {
+        if (!existingIds.has(incoming.id)) {
+          creates += 1;
+        } else {
+          const local = snippets.find((s) => s.id === incoming.id)!;
+          if (local.title === incoming.title && local.body === incoming.body) {
+            skipped += 1;
+          } else {
+            updates += 1;
+          }
+        }
+      }
+      const estimatedBytes = JSON.stringify({
+        version: 1,
+        nextRevision: mode === 'merge' ? nextRevision + creates : body.nextRevision ?? nextRevision,
+        snippets: body.snippets,
+        scratchpad: body.scratchpad,
+      }).length;
+      return response({
+        valid: true,
+        creates,
+        updates,
+        skipped,
+        conflicts: [],
+        estimatedBytes,
+      });
+    }
+
+    if (pathname === '/api/import' && method === 'POST') {
+      const errorMsg = validateImportBody(body);
+      if (errorMsg) return response({ error: errorMsg }, 400);
+      const mode = searchParams.get('mode') ?? 'replace';
+      const policy = searchParams.get('scratchpadPolicy') ?? 'keep';
+      if (mode === 'merge') {
+        for (const incoming of body.snippets as Snippet[]) {
+          const idx = snippets.findIndex((s) => s.id === incoming.id);
+          if (idx === -1) {
+            snippets.push({ ...incoming, tags: [...incoming.tags], revision: nextRevision++ });
+          } else if (snippets[idx].title !== incoming.title || snippets[idx].body !== incoming.body) {
+            snippets[idx] = { ...incoming, tags: [...incoming.tags], revision: nextRevision++ };
+          }
+        }
+        if (policy === 'replace') {
+          scratchpad = body.scratchpad;
+        } else if (policy === 'append' && body.scratchpad.length > 0) {
+          scratchpad = scratchpad.length > 0 ? `${scratchpad}\n\n${body.scratchpad}` : body.scratchpad;
+        }
+        return response({ ok: true, creates: body.snippets.length, updates: 0, skipped: 0, conflicts: [] });
       }
       snippets = body.snippets.map((snippet: Snippet) => ({ ...snippet, tags: [...snippet.tags] }));
       scratchpad = body.scratchpad;
@@ -919,9 +986,10 @@ describe('ui.import-export', () => {
     expect(exportIndex).toBeGreaterThan(putIndex);
   });
 
-  it('imports valid files and cancels pending scratchpad edits before replacing data', async () => {
+  it('previews and imports valid files after confirmation, cancelling pending scratchpad edits', async () => {
     const api = createFakeApi({ snippets: [makeSnippet({ id: ID1, title: 'Old' })], scratchpad: 'old' });
     await renderLoaded();
+    const user = userEvent.setup();
     const fileInput = screen.getByLabelText('Import JSON file');
     fireEvent.change(scratchpadInput(), { target: { value: 'pending' } });
 
@@ -937,14 +1005,104 @@ describe('ui.import-export', () => {
     const file = new File([JSON.stringify(imported)], 'import.json', { type: 'application/json' });
     fireEvent.change(fileInput, { target: { files: [file] } });
 
+    const dialog = await screen.findByRole('dialog', { name: /Import Preview: import\.json/i });
+    expect(within(dialog).getByText('Creates: 1')).toBeInTheDocument();
+    expect(within(dialog).getByText(/Replace mode will overwrite/i)).toBeInTheDocument();
+    expect(api.calls.filter((call) => call.url.startsWith('/api/import/preview'))).toHaveLength(1);
+    expect(api.calls.filter((call) => call.url === '/api/import' || call.url.startsWith('/api/import?'))).toHaveLength(0);
+
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm import' }));
     await waitFor(() => expect(screen.getByText('Imported.')).toBeInTheDocument());
     expect(listTitles()).toEqual(['Imported']);
     expect(scratchpadInput()).toHaveValue('from file');
-    const importCall = api.calls.find((call) => call.method === 'POST' && call.url === '/api/import');
+    const importCall = api.calls.find((call) => call.method === 'POST' && call.url.startsWith('/api/import?'));
     expect(importCall?.body.exportedAt).toBe('2026-02-01T10:00:00.000Z');
     await new Promise((resolve) => setTimeout(resolve, 500));
     expect(api.getScratchpad()).toBe('from file');
     expect(scratchpadInput()).toHaveValue('from file');
+  });
+
+  it('supports Merge mode, Scratchpad policy recomputation, and Cancel without mutating state', async () => {
+    const api = createFakeApi({ snippets: [makeSnippet({ id: ID1, title: 'Existing' })], scratchpad: 'local pad' });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    await user.selectOptions(screen.getByLabelText('Import mode'), 'merge');
+    const policySelect = screen.getByLabelText('Scratchpad policy');
+    await user.selectOptions(policySelect, 'append');
+
+    const incoming = {
+      version: 1,
+      nextRevision: 2,
+      snippets: [makeSnippet({ id: ID2, title: 'Merged', revision: 1 })],
+      scratchpad: 'remote pad',
+    };
+    const file = new File([JSON.stringify(incoming)], 'merge.json', { type: 'application/json' });
+    fireEvent.change(screen.getByLabelText('Import JSON file'), { target: { files: [file] } });
+
+    const dialog = await screen.findByRole('dialog', { name: /Import Preview: merge\.json/i });
+    expect(within(dialog).queryByText(/Replace mode will overwrite/i)).not.toBeInTheDocument();
+    expect(api.calls.some((call) => call.url === '/api/import/preview?mode=merge&scratchpadPolicy=append')).toBe(true);
+
+    // Changing policy in modal recomputes preview
+    await user.selectOptions(within(dialog).getByLabelText('Preview scratchpad policy'), 'replace');
+    await waitFor(() =>
+      expect(api.calls.some((call) => call.url === '/api/import/preview?mode=merge&scratchpadPolicy=replace')).toBe(
+        true,
+      ),
+    );
+
+    // Cancel leaves state untouched
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(listTitles()).toEqual(['Existing']);
+    expect(scratchpadInput()).toHaveValue('local pad');
+    expect(api.calls.filter((call) => call.url.startsWith('/api/import?'))).toHaveLength(0);
+
+    // Re-open and Confirm merge
+    fireEvent.change(screen.getByLabelText('Import JSON file'), { target: { files: [file] } });
+    const dialog2 = await screen.findByRole('dialog', { name: /Import Preview: merge\.json/i });
+    await user.click(within(dialog2).getByRole('button', { name: 'Confirm import' }));
+    await waitFor(() => expect(screen.getByText('Imported.')).toBeInTheDocument());
+    expect(listTitles()).toEqual(['Merged', 'Existing']);
+    expect(scratchpadInput()).toHaveValue('remote pad');
+  });
+
+  it('recomputes preview when switching mode inside the modal and toggles the replace warning', async () => {
+    const api = createFakeApi({ snippets: [makeSnippet({ id: ID1, title: 'Existing' })], scratchpad: 'local pad' });
+    await renderLoaded();
+    const user = userEvent.setup();
+
+    const incoming = {
+      version: 1,
+      nextRevision: 2,
+      snippets: [makeSnippet({ id: ID2, title: 'Incoming', revision: 1 })],
+      scratchpad: 'incoming pad',
+    };
+    const file = new File([JSON.stringify(incoming)], 'switch.json', { type: 'application/json' });
+    fireEvent.change(screen.getByLabelText('Import JSON file'), { target: { files: [file] } });
+
+    const dialog = await screen.findByRole('dialog', { name: /Import Preview: switch\.json/i });
+    expect(within(dialog).getByText(/Replace mode will overwrite/i)).toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Preview scratchpad policy')).not.toBeInTheDocument();
+
+    // Switch from Replace to Merge inside the modal
+    await user.selectOptions(within(dialog).getByLabelText('Preview import mode'), 'merge');
+    await waitFor(() =>
+      expect(api.calls.some((call) => call.url === '/api/import/preview?mode=merge&scratchpadPolicy=keep')).toBe(true),
+    );
+    expect(within(dialog).queryByText(/Replace mode will overwrite/i)).not.toBeInTheDocument();
+    expect(within(dialog).getByLabelText('Preview scratchpad policy')).toBeInTheDocument();
+
+    // Switch back to Replace inside the modal
+    await user.selectOptions(within(dialog).getByLabelText('Preview import mode'), 'replace');
+    await waitFor(() =>
+      expect(api.calls.filter((call) => call.url === '/api/import/preview?mode=replace')).toHaveLength(2),
+    );
+    expect(within(dialog).getByText(/Replace mode will overwrite/i)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(api.calls.filter((call) => call.url.startsWith('/api/import?'))).toHaveLength(0);
   });
 
   it('rejects invalid import files and leaves data unchanged', async () => {
@@ -971,7 +1129,8 @@ describe('ui.import-export', () => {
     const tooLarge = new File(['x'.repeat(5 * 1024 * 1024 + 1)], 'big.json', { type: 'application/json' });
     fireEvent.change(fileInput, { target: { files: [tooLarge] } });
     await waitFor(() => expect(screen.getByText('Import file must be 5 MB or smaller.')).toBeInTheDocument());
-    expect(api.calls.filter((call) => call.url === '/api/import')).toHaveLength(1);
+    expect(api.calls.filter((call) => call.url.startsWith('/api/import/preview'))).toHaveLength(1);
+    expect(api.calls.filter((call) => call.url === '/api/import' || call.url.startsWith('/api/import?'))).toHaveLength(0);
   });
 
   it('keeps pending scratchpad edits and leaves the Saving status when an import is rejected', async () => {
@@ -1084,6 +1243,8 @@ describe('ui.storage-isolation', () => {
       { type: 'application/json' },
     );
     fireEvent.change(fileInput, { target: { files: [file] } });
+    const importDialog = await screen.findByRole('dialog', { name: /Import Preview/i });
+    await user.click(within(importDialog).getByRole('button', { name: 'Confirm import' }));
     await waitFor(() => expect(screen.getByText('Imported.')).toBeInTheDocument());
 
     await user.click(within(scratchpadRegion()).getByRole('button', { name: 'Clear' }));

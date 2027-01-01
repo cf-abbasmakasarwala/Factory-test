@@ -609,6 +609,73 @@ describe('server.revision-bounds', () => {
     const reloaded = await startServer({ dataFile: server.dataFile });
     expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
   });
+
+  it('keeps the stored data readable after a merge create near the safe-integer revision limit', async () => {
+    const server = await startServer();
+    const nearMax = Number.MAX_SAFE_INTEGER - 1;
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({ nextRevision: nearMax, snippets: [] }),
+    );
+    expect(imported.status).toBe(200);
+
+    const merged = await api(
+      server,
+      'POST',
+      '/api/import?mode=merge',
+      importDoc({ snippets: [exportSnippet({ id: ID1, revision: 1 })] }),
+    );
+    expect(merged.status).toBe(400);
+    expect((await api(server, 'GET', '/api/snippets')).json.snippets).toEqual([]);
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
+  });
+
+  it('keeps the stored data readable after a merge update near the safe-integer revision limit', async () => {
+    const server = await startServer();
+    const nearMax = Number.MAX_SAFE_INTEGER - 1;
+    const imported = await api(
+      server,
+      'POST',
+      '/api/import',
+      importDoc({
+        nextRevision: nearMax,
+        snippets: [
+          exportSnippet({
+            id: ID1,
+            revision: nearMax - 1,
+            updatedAt: '2026-01-01T00:00:00.000Z',
+          }),
+        ],
+      }),
+    );
+    expect(imported.status).toBe(200);
+
+    const before = await api(server, 'GET', `/api/snippets/${ID1}`);
+    const merged = await api(
+      server,
+      'POST',
+      '/api/import?mode=merge',
+      importDoc({
+        snippets: [
+          exportSnippet({
+            id: ID1,
+            title: 'Updated via merge at boundary',
+            revision: 1,
+            updatedAt: '2026-01-02T00:00:00.000Z',
+          }),
+        ],
+      }),
+    );
+    expect(merged.status).toBe(400);
+    expect((await api(server, 'GET', `/api/snippets/${ID1}`)).json).toEqual(before.json);
+
+    const reloaded = await startServer({ dataFile: server.dataFile });
+    expect((await api(reloaded, 'GET', '/api/status')).json).toEqual({ ok: true });
+  });
 });
 
 describe('server.export-cap-roundtrip', () => {
@@ -932,5 +999,309 @@ describe('server.security-boundaries', () => {
     }
 
     expect((await api(server, 'GET', '/api/unknown')).status).toBe(404);
+  });
+});
+
+describe('server.import-preview-and-merge', () => {
+  it('previews replace and merge imports without mutating store or disk', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Local', body: 'Local body', tags: ['a'] }));
+    await api(server, 'PUT', '/api/scratchpad', { content: 'Local scratchpad' });
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    const incoming = importDoc({
+      nextRevision: 5,
+      snippets: [
+        exportSnippet({ id: ID1, title: 'Updated', body: 'New body', tags: ['a'], updatedAt: '2099-01-01T00:00:00.000Z', revision: 1 }),
+        exportSnippet({ id: ID2, title: 'Added', body: 'Added body', tags: ['b'], revision: 2 }),
+      ],
+      scratchpad: 'Incoming scratchpad',
+    });
+
+    const previewMerge = await api(server, 'POST', '/api/import/preview?mode=merge&scratchpadPolicy=append', incoming);
+    expect(previewMerge.status).toBe(200);
+    expect(previewMerge.json).toMatchObject({
+      valid: true,
+      creates: 1,
+      updates: 1,
+      skipped: 0,
+      conflicts: [],
+    });
+    expect(typeof previewMerge.json.estimatedBytes).toBe('number');
+    expect(previewMerge.json.estimatedBytes).toBeGreaterThan(0);
+
+    const previewReplace = await api(server, 'POST', '/api/import/preview?mode=replace', incoming);
+    expect(previewReplace.status).toBe(200);
+    expect(previewReplace.json).toMatchObject({
+      valid: true,
+      creates: 1,
+      updates: 1,
+      skipped: 0,
+      conflicts: [],
+    });
+
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+    expect((await api(server, 'GET', '/api/snippets')).json.snippets).toHaveLength(1);
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Local scratchpad');
+
+    const badPreview = await api(server, 'POST', '/api/import/preview?mode=invalid', incoming);
+    expect(badPreview.status).toBe(400);
+    const wrongTypePreview = await api(server, 'POST', '/api/import/preview', JSON.stringify(incoming), {
+      'Content-Type': 'text/plain',
+    });
+    expect(wrongTypePreview.status).toBe(415);
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+  });
+
+  it('merges snippets deterministically: creates, skips, updates, conflicts, and intra-file duplicates', async () => {
+    const server = await startServer();
+    // Create 3 local snippets
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Same', body: 'Same body', tags: ['t1'] }));
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID2, title: 'Old local', body: 'Old body', tags: ['t2'] }));
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID3, title: 'Newer local', body: 'Local wins', tags: ['t3'] }));
+
+    const local2 = (await api(server, 'GET', `/api/snippets/${ID2}`)).json.snippet;
+    const local3 = (await api(server, 'GET', `/api/snippets/${ID3}`)).json.snippet;
+    const id4 = '44444444-4444-4444-8444-444444444444';
+
+    const incoming = importDoc({
+      nextRevision: 10,
+      snippets: [
+        // Identical content -> skipped (even if incoming updatedAt differs)
+        exportSnippet({ id: ID1, title: 'Same', body: 'Same body', tags: ['t1'], pinned: false, revision: 1 }),
+        // Differing content & strictly newer updatedAt -> updated with fresh local revision
+        exportSnippet({ id: ID2, title: 'Updated title', body: 'Updated body', tags: ['t2'], updatedAt: '2099-01-01T00:00:00.000Z', revision: 1 }),
+        // Differing content & older or equal updatedAt -> conflict, local untouched
+        exportSnippet({ id: ID3, title: 'Stale incoming', body: 'Stale body', tags: ['t3'], updatedAt: local3.updatedAt, revision: 2 }),
+        // New ID -> created with fresh local revision
+        exportSnippet({ id: id4, title: 'Brand new', body: 'New body', tags: ['t4'], revision: 2 }),
+        // Intra-file duplicate ID -> first wins, second listed in conflicts
+        exportSnippet({ id: id4, title: 'Duplicate new', body: 'Dup body', tags: ['t4'], revision: 3 }),
+      ],
+      scratchpad: 'Ignored in keep',
+    });
+
+    const merged = await api(server, 'POST', '/api/import?mode=merge', incoming);
+    expect(merged.status).toBe(200);
+    expect(merged.json).toMatchObject({
+      ok: true,
+      creates: 1,
+      updates: 1,
+      skipped: 1,
+    });
+    expect(merged.json.conflicts).toHaveLength(2);
+    expect(merged.json.conflicts.map((c: any) => c.id)).toEqual([ID3, id4]);
+
+    const after1 = (await api(server, 'GET', `/api/snippets/${ID1}`)).json.snippet;
+    expect(after1.revision).toBe(1);
+    const after2 = (await api(server, 'GET', `/api/snippets/${ID2}`)).json.snippet;
+    expect(after2.title).toBe('Updated title');
+    expect(after2.revision).toBeGreaterThan(local2.revision);
+    const after3 = (await api(server, 'GET', `/api/snippets/${ID3}`)).json.snippet;
+    expect(after3).toEqual(local3);
+    const after4 = (await api(server, 'GET', `/api/snippets/${id4}`)).json.snippet;
+    expect(after4.title).toBe('Brand new');
+    expect(after4.revision).toBeGreaterThan(after2.revision);
+  });
+
+  it('applies scratchpadPolicy keep, replace, and append in merge mode', async () => {
+    const server = await startServer();
+    await api(server, 'PUT', '/api/scratchpad', { content: 'Existing' });
+
+    // Default (keep)
+    await api(server, 'POST', '/api/import?mode=merge', importDoc({ snippets: [], scratchpad: 'New' }));
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Existing');
+
+    // Append non-empty + non-empty -> joined with \n\n
+    await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=append', importDoc({ snippets: [], scratchpad: 'Appended' }));
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Existing\n\nAppended');
+
+    // Append empty imported -> leaves existing unchanged
+    await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=append', importDoc({ snippets: [], scratchpad: '' }));
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Existing\n\nAppended');
+
+    // Replace with empty -> clears scratchpad
+    await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=replace', importDoc({ snippets: [], scratchpad: '' }));
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('');
+
+    // Append non-empty into empty existing -> uses imported unchanged
+    await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=append', importDoc({ snippets: [], scratchpad: 'Only imported' }));
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Only imported');
+  });
+
+  it('rejects prototype pollution keys and excessive JSON nesting on import and preview without mutating state', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput());
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    const protoPayload = '{"version":1,"nextRevision":2,"snippets":[],"scratchpad":"","__proto__":{"polluted":true}}';
+    const constructorPayload = '{"version":1,"nextRevision":2,"snippets":[],"scratchpad":"","constructor":{"x":1}}';
+    const prototypePayload = '{"version":1,"nextRevision":2,"snippets":[],"scratchpad":"","prototype":{"x":1}}';
+
+    for (const payload of [protoPayload, constructorPayload, prototypePayload]) {
+      expect((await api(server, 'POST', '/api/import', payload)).status).toBe(400);
+      expect((await api(server, 'POST', '/api/import/preview', payload)).status).toBe(400);
+    }
+
+    let deep: unknown = 'leaf';
+    for (let i = 0; i < 20; i += 1) {
+      deep = { nested: deep };
+    }
+    const deepPayload = JSON.stringify({ version: 1, nextRevision: 2, snippets: [], scratchpad: '', extra: deep });
+    expect((await api(server, 'POST', '/api/import', deepPayload)).status).toBe(400);
+    expect((await api(server, 'POST', '/api/import/preview', deepPayload)).status).toBe(400);
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+  });
+
+  it('rolls back cleanly when merge exceeds MAX_STATE_BYTES (5 MiB)', async () => {
+    const server = await startServer();
+    const bigScratchpad = 'a'.repeat(MAX_STATE_BYTES - 1024);
+    expect((await api(server, 'PUT', '/api/scratchpad', { content: bigScratchpad })).status).toBe(200);
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    const overflowDoc = importDoc({
+      snippets: [exportSnippet({ id: ID2, body: 'b'.repeat(2048) })],
+      scratchpad: 'c'.repeat(2048),
+    });
+
+    const previewOver = await api(server, 'POST', '/api/import/preview?mode=merge&scratchpadPolicy=append', overflowDoc);
+    expect(previewOver.status).toBe(413);
+
+    const mergeOver = await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=append', overflowDoc);
+    expect(mergeOver.status).toBe(413);
+
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+    expect((await api(server, 'GET', '/api/snippets')).json.snippets).toEqual([]);
+  });
+
+  it('filters GET /api/export by ?tag= case-insensitively and rejects blank or repeated tag params', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Work 1', tags: ['Work', 'urgent'] }));
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID2, title: 'Personal', tags: ['personal', 'work-ish'] }));
+    await api(server, 'PUT', '/api/scratchpad', { content: 'Full scratchpad' });
+
+    const filtered = await api(server, 'GET', '/api/export?tag=%20work%20');
+    expect(filtered.status).toBe(200);
+    expect(filtered.json.version).toBe(1);
+    expect(filtered.json.scratchpad).toBe('Full scratchpad');
+    expect(filtered.json.snippets.map((s: any) => s.id)).toEqual([ID1]);
+    expect(filtered.json.nextRevision).toBeGreaterThan(filtered.json.snippets[0].revision);
+
+    const emptyMatch = await api(server, 'GET', '/api/export?tag=nonexistent');
+    expect(emptyMatch.status).toBe(200);
+    expect(emptyMatch.json.snippets).toEqual([]);
+    expect(emptyMatch.json.scratchpad).toBe('Full scratchpad');
+    expect(emptyMatch.json.nextRevision).toBeGreaterThanOrEqual(1);
+
+    expect((await api(server, 'GET', '/api/export?tag=')).status).toBe(400);
+    expect((await api(server, 'GET', '/api/export?tag=%20%20')).status).toBe(400);
+    expect((await api(server, 'GET', '/api/export?tag=work&tag=urgent')).status).toBe(400);
+  });
+
+  it('supports wrapper envelope, rejects conflicting or repeated mode/policy params, and enforces 503 when degraded', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Local', body: 'Local body' }));
+    await api(server, 'PUT', '/api/scratchpad', { content: 'Local pad' });
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    const doc = importDoc({
+      snippets: [exportSnippet({ id: ID2, title: 'Wrapped', body: 'Wrapped body', revision: 1 })],
+      scratchpad: 'Wrapped pad',
+    });
+
+    // Conflicting query vs wrapper body -> 400 without mutating state
+    const conflictMode = await api(server, 'POST', '/api/import/preview?mode=replace', {
+      mode: 'merge',
+      document: doc,
+    });
+    expect(conflictMode.status).toBe(400);
+
+    const conflictPolicy = await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=keep', {
+      mode: 'merge',
+      scratchpadPolicy: 'append',
+      document: doc,
+    });
+    expect(conflictPolicy.status).toBe(400);
+
+    // Repeated mode / scratchpadPolicy query params -> 400
+    expect((await api(server, 'POST', '/api/import/preview?mode=merge&mode=replace', doc)).status).toBe(400);
+    expect(
+      (await api(server, 'POST', '/api/import?mode=merge&scratchpadPolicy=keep&scratchpadPolicy=append', doc)).status,
+    ).toBe(400);
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
+
+    // Valid wrapper envelope works for both preview and import
+    const wrappedPreview = await api(server, 'POST', '/api/import/preview', {
+      mode: 'merge',
+      scratchpadPolicy: 'append',
+      document: doc,
+    });
+    expect(wrappedPreview.status).toBe(200);
+    expect(wrappedPreview.json).toMatchObject({ valid: true, creates: 1, updates: 0, skipped: 0, conflicts: [] });
+
+    const wrappedImport = await api(server, 'POST', '/api/import', {
+      mode: 'merge',
+      scratchpadPolicy: 'append',
+      document: doc,
+    });
+    expect(wrappedImport.status).toBe(200);
+    expect(wrappedImport.json).toMatchObject({ ok: true, creates: 1 });
+    expect((await api(server, 'GET', '/api/scratchpad')).json.content).toBe('Local pad\n\nWrapped pad');
+
+    // Degraded store returns 503 on preview, import, and tag-filtered export
+    const degradedServer = await startServer({
+      setUp: async (dataFile) => {
+        await fs.mkdir(path.dirname(dataFile), { recursive: true });
+        await fs.writeFile(dataFile, '{corrupt json', 'utf8');
+      },
+    });
+    expect((await api(degradedServer, 'POST', '/api/import/preview', doc)).status).toBe(503);
+    expect((await api(degradedServer, 'POST', '/api/import', doc)).status).toBe(503);
+    expect((await api(degradedServer, 'GET', '/api/export?tag=work')).status).toBe(503);
+  });
+
+  it('rejects strictly older updatedAt as conflict, nested prototype-pollution keys, and raw >5 MiB bodies', async () => {
+    const server = await startServer();
+    await api(server, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Local', body: 'Local body' }));
+    const local1 = (await api(server, 'GET', `/api/snippets/${ID1}`)).json.snippet;
+    const beforeDisk = await fs.readFile(server.dataFile, 'utf8');
+
+    // Strictly older updatedAt -> conflict, local untouched
+    const olderDoc = importDoc({
+      snippets: [
+        exportSnippet({
+          id: ID1,
+          title: 'Older incoming',
+          body: 'Older body',
+          updatedAt: '2000-01-01T00:00:00.000Z',
+          revision: 1,
+        }),
+      ],
+    });
+    const mergeOlder = await api(server, 'POST', '/api/import?mode=merge', olderDoc);
+    expect(mergeOlder.status).toBe(200);
+    expect(mergeOlder.json).toMatchObject({ ok: true, creates: 0, updates: 0, skipped: 0 });
+    expect(mergeOlder.json.conflicts).toHaveLength(1);
+    expect(mergeOlder.json.conflicts[0].id).toBe(ID1);
+    expect((await api(server, 'GET', `/api/snippets/${ID1}`)).json.snippet).toEqual(local1);
+
+    // Nested prototype-pollution key inside snippets[0]
+    const nestedProto =
+      '{"version":1,"nextRevision":2,"snippets":[{"id":"' +
+      ID2 +
+      '","title":"T","body":"B","tags":[],"pinned":false,"createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","revision":1,"__proto__":{"polluted":true}}],"scratchpad":""}';
+    expect((await api(server, 'POST', '/api/import/preview', nestedProto)).status).toBe(400);
+    expect((await api(server, 'POST', '/api/import', nestedProto)).status).toBe(400);
+
+    // Raw HTTP body > MAX_IMPORT_BYTES returns 413 on both preview and import
+    const oversizedBody = JSON.stringify(
+      importDoc({
+        snippets: [],
+        scratchpad: 'x'.repeat(MAX_IMPORT_BYTES + 1024),
+      }),
+    );
+    expect((await api(server, 'POST', '/api/import/preview', oversizedBody)).status).toBe(413);
+    expect((await api(server, 'POST', '/api/import', oversizedBody)).status).toBe(413);
+    expect(await fs.readFile(server.dataFile, 'utf8')).toBe(beforeDisk);
   });
 });

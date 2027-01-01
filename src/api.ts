@@ -127,12 +127,64 @@ export async function updateScratchpad(content: string, options: { keepalive?: b
   });
 }
 
-export async function exportData(): Promise<ExportDocument> {
-  return request<ExportDocument>('/api/export');
+export type ImportMode = 'replace' | 'merge';
+export type ScratchpadPolicy = 'keep' | 'append' | 'replace';
+
+export interface ImportConflict {
+  id: string;
+  reason: string;
 }
 
-export async function importData(document: unknown): Promise<void> {
-  await request<{ ok: true }>('/api/import', {
+export interface ImportPreviewResult {
+  valid: true;
+  creates: number;
+  updates: number;
+  skipped: number;
+  conflicts: ImportConflict[];
+  estimatedBytes: number;
+}
+
+export interface ImportResult {
+  ok: true;
+  creates?: number;
+  updates?: number;
+  skipped?: number;
+  conflicts?: ImportConflict[];
+}
+
+export interface ImportOptions {
+  mode?: ImportMode;
+  scratchpadPolicy?: ScratchpadPolicy;
+}
+
+function buildImportQuery(options: ImportOptions): string {
+  const params = new URLSearchParams();
+  if (options.mode) params.set('mode', options.mode);
+  if (options.scratchpadPolicy) params.set('scratchpadPolicy', options.scratchpadPolicy);
+  const query = params.toString();
+  return query.length > 0 ? `?${query}` : '';
+}
+
+export async function exportData(options: { tag?: string } = {}): Promise<ExportDocument> {
+  const query = options.tag ? `?tag=${encodeURIComponent(options.tag)}` : '';
+  return request<ExportDocument>(`/api/export${query}`);
+}
+
+export async function previewImport(
+  document: unknown,
+  options: ImportOptions = {},
+): Promise<ImportPreviewResult> {
+  return request<ImportPreviewResult>(`/api/import/preview${buildImportQuery(options)}`, {
+    method: 'POST',
+    body: JSON.stringify(document),
+  });
+}
+
+export async function importData(
+  document: unknown,
+  options: ImportOptions = {},
+): Promise<ImportResult> {
+  return request<ImportResult>(`/api/import${buildImportQuery(options)}`, {
     method: 'POST',
     body: JSON.stringify(document),
   });
