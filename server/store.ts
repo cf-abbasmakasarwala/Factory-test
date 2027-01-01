@@ -5,6 +5,8 @@ import {
   AppError,
   MAX_REVISION,
   MAX_STATE_BYTES,
+  assertSafeJsonStructure,
+  computeMergePlan,
   createExportDocument,
   emptyState,
   exportEnvelopeOverheadBytes,
@@ -15,7 +17,11 @@ import {
   validateStoredState,
   type AppState,
   type ExportDocument,
+  type ImportMode,
+  type ImportPreviewResult,
+  type ImportResult,
   type PatchInput,
+  type ScratchpadPolicy,
   type Snippet,
 } from './validation';
 
@@ -224,16 +230,60 @@ export class Store {
     });
   }
 
-  exportDocument(): ExportDocument {
+  exportDocument(options: { tag?: string } = {}): ExportDocument {
     this.assertWritable();
-    return createExportDocument(this.state, new Date().toISOString());
+    return createExportDocument(this.state, new Date().toISOString(), options.tag);
   }
 
-  importDocument(raw: unknown): Promise<void> {
+  previewImport(
+    raw: unknown,
+    options: { mode?: ImportMode; scratchpadPolicy?: ScratchpadPolicy } = {},
+  ): Promise<ImportPreviewResult> {
     return this.enqueue(async () => {
       this.assertWritable();
-      const candidate = validateImportDocument(raw);
-      await this.writeState(candidate);
+      assertSafeJsonStructure(raw);
+      const mode = options.mode ?? 'replace';
+      const scratchpadPolicy = options.scratchpadPolicy ?? 'keep';
+      const incoming = validateImportDocument(raw, { allowDuplicateIds: mode === 'merge' });
+      const plan = computeMergePlan(this.state, incoming, mode, scratchpadPolicy, new Date().toISOString());
+      const estimatedBytes =
+        Buffer.byteLength(JSON.stringify(plan.nextState), 'utf8') + exportEnvelopeOverheadBytes();
+      if (estimatedBytes > MAX_STATE_BYTES) {
+        throw new AppError(413, 'Data exceeds the 5 MiB limit. Remove some content and try again.');
+      }
+      return {
+        valid: true,
+        creates: plan.creates,
+        updates: plan.updates,
+        skipped: plan.skipped,
+        conflicts: plan.conflicts,
+        estimatedBytes,
+      };
+    });
+  }
+
+  importDocument(
+    raw: unknown,
+    options: { mode?: ImportMode; scratchpadPolicy?: ScratchpadPolicy } = {},
+  ): Promise<ImportResult> {
+    return this.enqueue(async () => {
+      this.assertWritable();
+      assertSafeJsonStructure(raw);
+      const mode = options.mode ?? 'replace';
+      const scratchpadPolicy = options.scratchpadPolicy ?? 'keep';
+      const incoming = validateImportDocument(raw, { allowDuplicateIds: mode === 'merge' });
+      const plan = computeMergePlan(this.state, incoming, mode, scratchpadPolicy, new Date().toISOString());
+      await this.writeState(plan.nextState);
+      if (mode === 'merge') {
+        return {
+          ok: true,
+          creates: plan.creates,
+          updates: plan.updates,
+          skipped: plan.skipped,
+          conflicts: plan.conflicts,
+        };
+      }
+      return { ok: true };
     });
   }
 }

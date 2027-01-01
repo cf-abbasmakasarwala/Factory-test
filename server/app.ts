@@ -5,6 +5,9 @@ import {
   AppError,
   MAX_IMPORT_BYTES,
   ValidationError,
+  assertSafeJsonStructure,
+  type ImportMode,
+  type ScratchpadPolicy,
   type Snippet,
 } from './validation';
 import type { Store } from './store';
@@ -195,6 +198,75 @@ async function handleStatic(req: IncomingMessage, res: ServerResponse, rawPath: 
   }
 }
 
+function parseSingleQueryParam(params: URLSearchParams, name: string): string | undefined {
+  const values = params.getAll(name);
+  if (values.length > 1) {
+    throw new ValidationError(`Repeated query parameter: ${name}.`);
+  }
+  return values.length === 1 ? values[0] : undefined;
+}
+
+function parseImportMode(value: unknown): ImportMode {
+  if (value === 'replace' || value === 'merge') return value;
+  throw new ValidationError('Import mode must be "replace" or "merge".', {
+    mode: 'Invalid import mode.',
+  });
+}
+
+function parseScratchpadPolicy(value: unknown): ScratchpadPolicy {
+  if (value === 'keep' || value === 'append' || value === 'replace') return value;
+  throw new ValidationError('Scratchpad policy must be "keep", "append", or "replace".', {
+    scratchpadPolicy: 'Invalid scratchpad policy.',
+  });
+}
+
+function parseImportEnvelope(
+  body: unknown,
+  queryString: string,
+): { document: unknown; mode: ImportMode; scratchpadPolicy: ScratchpadPolicy } {
+  const params = new URLSearchParams(queryString);
+  const queryModeRaw = parseSingleQueryParam(params, 'mode');
+  const queryPolicyRaw = parseSingleQueryParam(params, 'scratchpadPolicy');
+
+  const isWrapper =
+    typeof body === 'object' && body !== null && !Array.isArray(body) && 'document' in body;
+
+  let bodyModeRaw: unknown;
+  let bodyPolicyRaw: unknown;
+  let document: unknown = body;
+
+  if (isWrapper) {
+    const record = body as Record<string, unknown>;
+    const allowed = new Set(['mode', 'scratchpadPolicy', 'document']);
+    for (const key of Object.keys(record)) {
+      if (!allowed.has(key)) {
+        throw new ValidationError(`Unknown import field: ${key}.`);
+      }
+    }
+    bodyModeRaw = record.mode;
+    bodyPolicyRaw = record.scratchpadPolicy;
+    document = record.document;
+  }
+
+  if (queryModeRaw !== undefined && bodyModeRaw !== undefined && queryModeRaw !== bodyModeRaw) {
+    throw new ValidationError('Conflicting mode between query parameter and request body.');
+  }
+  if (
+    queryPolicyRaw !== undefined &&
+    bodyPolicyRaw !== undefined &&
+    queryPolicyRaw !== bodyPolicyRaw
+  ) {
+    throw new ValidationError('Conflicting scratchpadPolicy between query parameter and request body.');
+  }
+
+  const rawMode = queryModeRaw ?? bodyModeRaw;
+  const rawPolicy = queryPolicyRaw ?? bodyPolicyRaw;
+  const mode = rawMode !== undefined ? parseImportMode(rawMode) : 'replace';
+  const scratchpadPolicy = rawPolicy !== undefined ? parseScratchpadPolicy(rawPolicy) : 'keep';
+
+  return { document, mode, scratchpadPolicy };
+}
+
 async function handleRequest(req: IncomingMessage, res: ServerResponse, options: AppOptions): Promise<void> {
   checkHostAndOrigin(req);
   checkJsonContentType(req);
@@ -202,6 +274,7 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, options:
   const url = req.url ?? '/';
   const queryIndex = url.indexOf('?');
   const rawPath = queryIndex === -1 ? url : url.slice(0, queryIndex);
+  const queryString = queryIndex === -1 ? '' : url.slice(queryIndex + 1);
   const method = req.method ?? 'GET';
 
   if (rawPath !== '/api' && !rawPath.startsWith('/api/')) {
@@ -211,7 +284,10 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, options:
 
   const segments = rawPath.split('/').filter((segment) => segment.length > 0);
   const { store } = options;
-  const bodyLimit = rawPath === '/api/import' ? MAX_IMPORT_BYTES : OTHER_BODY_LIMIT;
+  const bodyLimit =
+    rawPath === '/api/import' || rawPath === '/api/import/preview'
+      ? MAX_IMPORT_BYTES
+      : OTHER_BODY_LIMIT;
 
   if (segments.length === 2 && segments[1] === 'status') {
     if (method !== 'GET') throw new AppError(404, 'Not found.');
@@ -270,15 +346,32 @@ async function handleRequest(req: IncomingMessage, res: ServerResponse, options:
 
   if (segments.length === 2 && segments[1] === 'export') {
     if (method !== 'GET') throw new AppError(404, 'Not found.');
-    sendJson(res, 200, store.exportDocument());
+    const params = new URLSearchParams(queryString);
+    const tag = parseSingleQueryParam(params, 'tag');
+    if (tag !== undefined && tag.trim().length === 0) {
+      throw new ValidationError('Tag filter must not be blank.', { tag: 'Tag filter must not be blank.' });
+    }
+    sendJson(res, 200, store.exportDocument(tag !== undefined ? { tag: tag.trim() } : {}));
+    return;
+  }
+
+  if (segments.length === 3 && segments[1] === 'import' && segments[2] === 'preview') {
+    if (method !== 'POST') throw new AppError(404, 'Not found.');
+    const body = parseJsonBody(await readBody(req, MAX_IMPORT_BYTES));
+    assertSafeJsonStructure(body);
+    const { document, mode, scratchpadPolicy } = parseImportEnvelope(body, queryString);
+    const preview = await store.previewImport(document, { mode, scratchpadPolicy });
+    sendJson(res, 200, preview);
     return;
   }
 
   if (segments.length === 2 && segments[1] === 'import') {
     if (method !== 'POST') throw new AppError(404, 'Not found.');
     const body = parseJsonBody(await readBody(req, MAX_IMPORT_BYTES));
-    await store.importDocument(body);
-    sendJson(res, 200, { ok: true });
+    assertSafeJsonStructure(body);
+    const { document, mode, scratchpadPolicy } = parseImportEnvelope(body, queryString);
+    const result = await store.importDocument(document, { mode, scratchpadPolicy });
+    sendJson(res, 200, result);
     return;
   }
 

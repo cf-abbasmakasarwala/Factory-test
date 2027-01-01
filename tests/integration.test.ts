@@ -393,4 +393,68 @@ describe('integration.boundaries', () => {
     },
     20000,
   );
+
+  it(
+    'persists merge imports, rolls back 5 MiB overflows, and serves tag-filtered exports across restarts',
+    async () => {
+      const dir = await tempDir();
+      const dataFile = path.join(dir, 'data', 'app-data.json');
+      const server = await startProcessServer(dataFile);
+      try {
+        await api(server.baseUrl, 'POST', '/api/snippets', snippetInput({ id: ID1, title: 'Local', tags: ['Alpha'] }));
+        await api(server.baseUrl, 'PUT', '/api/scratchpad', { content: 'Local pad' });
+
+        const doc = {
+          version: 1,
+          nextRevision: 5,
+          snippets: [
+            {
+              id: ID2,
+              title: 'Merged',
+              body: 'Merged body',
+              tags: ['Beta'],
+              pinned: false,
+              createdAt: '2026-01-01T00:00:00.000Z',
+              updatedAt: '2026-01-02T00:00:00.000Z',
+              revision: 1,
+            },
+          ],
+          scratchpad: 'Imported pad',
+        };
+
+        const preview = await api(server.baseUrl, 'POST', '/api/import/preview?mode=merge&scratchpadPolicy=append', doc);
+        expect(preview.status).toBe(200);
+        expect(preview.json).toMatchObject({ valid: true, creates: 1, updates: 0, skipped: 0, conflicts: [] });
+
+        const merged = await api(server.baseUrl, 'POST', '/api/import?mode=merge&scratchpadPolicy=append', doc);
+        expect(merged.status).toBe(200);
+
+        const beforeOverflow = await fs.readFile(dataFile, 'utf8');
+        const huge = {
+          version: 1,
+          nextRevision: 2,
+          snippets: [],
+          scratchpad: 'x'.repeat(MAX_IMPORT_BYTES),
+        };
+        expect((await api(server.baseUrl, 'POST', '/api/import?mode=merge&scratchpadPolicy=replace', huge)).status).toBe(413);
+        expect(await fs.readFile(dataFile, 'utf8')).toBe(beforeOverflow);
+
+        const exportedBeta = await api(server.baseUrl, 'GET', '/api/export?tag=beta');
+        expect(exportedBeta.status).toBe(200);
+        expect(exportedBeta.json.snippets.map((s: any) => s.id)).toEqual([ID2]);
+        expect(exportedBeta.json.scratchpad).toBe('Local pad\n\nImported pad');
+      } finally {
+        await server.stop();
+      }
+
+      const restarted = await startProcessServer(dataFile);
+      try {
+        expect((await api(restarted.baseUrl, 'GET', '/api/snippets')).json.snippets).toHaveLength(2);
+        expect((await api(restarted.baseUrl, 'GET', '/api/scratchpad')).json.content).toBe('Local pad\n\nImported pad');
+      } finally {
+        await restarted.stop();
+      }
+    },
+    20000,
+  );
 });
