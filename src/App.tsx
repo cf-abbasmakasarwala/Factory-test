@@ -12,9 +12,11 @@ import {
   type ScratchpadPolicy,
   type Snippet,
 } from './api';
+import { PlaceholderModal } from './components/PlaceholderModal';
 import { Scratchpad, type ScratchpadHandle } from './components/Scratchpad';
 import { SnippetEditor, type SnippetEditorHandle } from './components/SnippetEditor';
 import { SnippetList } from './components/SnippetList';
+import { extractPlaceholders, substitutePlaceholders, type PlaceholderDef } from './template';
 
 export interface ConfirmOptions {
   title: string;
@@ -311,6 +313,11 @@ export default function App() {
   const [confirmState, setConfirmState] = useState<{ options: ConfirmOptions; trigger: HTMLElement | null } | null>(
     null,
   );
+  const [placeholderState, setPlaceholderState] = useState<{
+    templateBody: string;
+    placeholders: PlaceholderDef[];
+    trigger: HTMLElement | null;
+  } | null>(null);
 
   const scratchpadRef = useRef<ScratchpadHandle>(null);
   const snippetEditorRef = useRef<SnippetEditorHandle>(null);
@@ -347,6 +354,26 @@ export default function App() {
   const requestConfirm = (options: ConfirmOptions): void => {
     const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setConfirmState({ options, trigger });
+  };
+
+  const requestInsertToScratchpad = (templateBody: string): void => {
+    if (mutationsDisabled || loading) return;
+    const placeholders = extractPlaceholders(templateBody);
+    if (placeholders.length === 0) {
+      scratchpadRef.current?.insertText(substitutePlaceholders(templateBody, new Map()));
+      return;
+    }
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setPlaceholderState({ templateBody, placeholders, trigger });
+  };
+
+  const handleQuickInsert = (): void => {
+    if (mutationsDisabled || loading) return;
+    if (!selectedSnippet) {
+      setPageNotice('Select a snippet first.');
+      return;
+    }
+    requestInsertToScratchpad(selectedSnippet.body);
   };
 
   const refreshSnippets = async (): Promise<void> => {
@@ -594,6 +621,7 @@ export default function App() {
               onDeleted={handleDeleted}
               onMissing={handleMissing}
               onRequestConfirm={requestConfirm}
+              onInsertToScratchpad={requestInsertToScratchpad}
             />
           ) : (
             <div className="empty-state">
@@ -605,7 +633,12 @@ export default function App() {
       </main>
 
       <section className="panel scratchpad-panel">
-        <Scratchpad ref={scratchpadRef} disabled={mutationsDisabled} onRequestConfirm={requestConfirm} />
+        <Scratchpad
+          ref={scratchpadRef}
+          disabled={mutationsDisabled}
+          onRequestConfirm={requestConfirm}
+          onQuickInsert={handleQuickInsert}
+        />
       </section>
 
       {importModal && (
@@ -635,6 +668,19 @@ export default function App() {
 
       {confirmState && (
         <ConfirmPopup options={confirmState.options} trigger={confirmState.trigger} onClose={() => setConfirmState(null)} />
+      )}
+
+      {placeholderState && (
+        <PlaceholderModal
+          placeholders={placeholderState.placeholders}
+          trigger={placeholderState.trigger}
+          onSubmit={(values) => {
+            const substituted = substitutePlaceholders(placeholderState.templateBody, values);
+            setPlaceholderState(null);
+            scratchpadRef.current?.insertText(substituted);
+          }}
+          onClose={() => setPlaceholderState(null)}
+        />
       )}
     </div>
   );
