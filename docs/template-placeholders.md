@@ -35,6 +35,13 @@ There are two ways to insert a snippet:
 - Insertion triggers the Scratchpad's debounced `PUT /api/scratchpad` autosave and updates the debounced Markdown preview via `src/markdown.ts` (`html: false`, unsafe URL schemes blocked).
 - Plain **Copy** in `SnippetEditor` continues to copy the raw snippet body with `{{...}}` placeholders intact.
 
+## Troubleshooting
+
+- **Malformed braces are not prompted or replaced (e.g., `{{}}`, `{{a b}}`, `{{:default}}`, `{single}`, `{{ unclosed`):**
+  `extractPlaceholders` and `substitutePlaceholders` in `src/template.ts` only match `/\{\{([^\s{}:]+)(?::([^{}]*))?\}\}/g`. Sequences with an empty name (`{{}}`, `{{:default}}`), whitespace in the name (`{{a b}}`), single or unclosed braces (`{single}`, `{{ unclosed`), or braces inside a default value are ignored during extraction and left untouched as literal text. If a snippet has no valid placeholders, `PlaceholderModal` is skipped and the snippet is inserted verbatim.
+- **Prototype-related placeholder names (e.g., `{{__proto__}}`, `{{constructor}}`, `{{prototype}}`, `{{toString}}`):**
+  `src/template.ts` stores extracted definitions, defaults, and submitted values in `Map` instances rather than plain objects. Because `Map` keys do not collide with `Object.prototype` properties and `Map.set` cannot mutate `Object.prototype`, prototype-like names are prompted and substituted like any other placeholder without prototype pollution.
+
 ## Key Files
 
 - `src/template.ts` — `extractPlaceholders` and `substitutePlaceholders`
